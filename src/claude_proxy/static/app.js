@@ -1685,6 +1685,15 @@ async function renderTickets(main) {
     ? `<div class="meter stack week">${pieces.filter(([, v]) => v > 0).map(segs).join("")}</div>
        <div class="legend week-legend">${pieces.map(chip).join("")}</div>`
     : `<div class="meter"></div><p class="sub">${t("tk.no_report")}</p>`;
+  // Anthropic's current 5-hour window as the sale check sees it (capacity.five_hour_room): used, reserved, margin and
+  // free, out of max_sold_5h_pct. Without a fresh 5-hour report, the shares sold now instead.
+  const win = f.window, sc5 = 100 / Math.max(1, f.max_sold_5h_pct);
+  const p5 = win ? [["used", win.used], ["reserved", win.reserved], ["margin", win.margin], ["free", Math.max(0, win.free)]] : [];
+  const fiveMeter = win
+    ? `<div class="limit-row" style="margin-top:8px"><span>${t("tk.five_window", { time: fmtDate(win.resets_at) })}${tipI("five_window")}</span><span class="num">${t("tk.free_to_sell", { v: pts(Math.max(0, win.free)) })}</span></div>
+       <div class="meter stack week">${p5.filter(([, v]) => v > 0).map(([k, v]) => `<span class="seg-${k}" style="width:${Math.max(0, Math.min(100, v * sc5))}%"></span>`).join("")}</div>
+       <div class="legend week-legend">${p5.map(([k, v]) => `<span><i class="seg-${k}"></i>${t(`tk.seg_${k}`, { v: pts(v) })}</span>`).join("")}</div>`
+    : `<div class="limit-row" style="margin-top:8px"><span>${t("tk.five_now")}</span><span class="num">${t("tk.of", { v: fmtPct(f.now, 1), max: fmtShare(f.max_sold_5h_pct) })}</span></div>${pct(f.now, f.max_sold_5h_pct)}`;
   main.innerHTML = `<section class="view"><h2>${t("tab.tickets")}</h2>
     <p class="lede">${t("tk.lede")}</p>
     <div class="grid">
@@ -1692,7 +1701,7 @@ async function renderTickets(main) {
         <div class="limit-row"><span>${t("tk.week")}${w.end ? ` · ${t("tk.week_resets", { date: fmtDate(w.end) })}` : ""}</span><span class="num">${w.fresh ? t("tk.free_to_sell", { v: pts(w.free) }) : "—"}</span></div>${weekMeter}
         <p class="sub">${t("tk.sold_week", { sold: pts(w.sold), returned: pts(w.returned) })}</p>
         ${cap.peak_week ? `<div class="limit-row" style="margin-top:8px"><span>${t("tk.peak_week", { date: fmtDate(cap.peak_week.start) })}</span><span class="num">${t("tk.of", { v: pts(cap.peak_week.sold), max: fmtShare(w.max_sold_pct) })}</span></div>${pct(cap.peak_week.sold, w.max_sold_pct)}` : ""}
-        <div class="limit-row" style="margin-top:8px"><span>${t("tk.five_now")}</span><span class="num">${t("tk.of", { v: fmtPct(f.now, 1), max: fmtShare(f.max_sold_5h_pct) })}</span></div>${pct(f.now, f.max_sold_5h_pct)}
+        ${fiveMeter}
         <div class="limit-row" style="margin-top:8px"><span>${t("tk.five_peak")}</span><span class="num">${t("tk.of", { v: fmtPct(f.peak_30d, 1), max: fmtShare(f.max_sold_5h_pct) })}</span></div>${pct(f.peak_30d, f.max_sold_5h_pct)}
         <div class="limit-row" style="margin-top:8px"><span>${t("sub.end")}</span><span class="num">${cap.subscription_end ? fmtDate(cap.subscription_end) : "—"} <a href="#" id="sub-end-edit">${t("sub.end_edit")}</a></span></div>
         ${cap.subscription_end ? "" : `<p class="error">${t("sub.end_unset", { date: w.end ? fmtDate(w.end) : "—" })}</p>`}

@@ -398,7 +398,7 @@ def test_summary_reports_the_week_in_points(acct):                      # spec t
     assert w["sold"] == pytest.approx(40 / 7 + 20 * 3 / 7)
     assert w["returned"] == pytest.approx(40 / 7 - 1)
     assert s["peak_week"] == {"start": W[1], "sold": pytest.approx(20 * 4 / 7)}
-    assert s["five_hour"] == {"now": 20, "peak_30d": 20, "max_sold_5h_pct": 100}
+    assert s["five_hour"] == {"now": 20, "peak_30d": 20, "max_sold_5h_pct": 100, "window": None}   # no 5-hour report
     assert s["hand_set_7d_pct"] == 93
     # the reserved piece pass by pass: only the running lite week pass holds points back (the ended day pass none)
     (r,) = s["reserved_by"]
@@ -603,3 +603,17 @@ def test_an_ended_bonus_reserves_nothing(acct):
     conn.execute("INSERT INTO ticket_bonuses(ticket_id, share_pct, starts_at, ends_at, granted_at) VALUES(?,?,?,?,?)",
                  (t["id"], 7, NOW - 1100, NOW - 100, NOW - 1100))
     assert capacity.reserved(conn, cfg, "default", W, att, None, 100.0, NOW) == pytest.approx(without)
+
+
+def test_summary_shows_the_5h_window_as_the_sale_check_sees_it(db):
+    conn, cfg, ids = seeded(db)
+    _five_hour_cfg(conn, cfg, ids)
+    five_hour(conn, 6.0)
+    grant(conn, cfg, ids, tier="lite", length="day")             # reserves 10: no use yet
+    win = capacity.summary(conn, cfg, "default", NOW)["five_hour"]["window"]
+    # the 6 nobody's request explains shrinks every pass's 5-hour limit, so the pass holds 10 × 0.94
+    assert (win["used"], win["reserved"], win["margin"], win["resets_at"]) == (6.0, pytest.approx(9.4), 0, NOW + 2 * 3600)
+    assert win["free"] == pytest.approx(100 - 6 - 9.4)
+    capacity.check_5h_room(conn, cfg, "default", win["free"], NOW, NOW)   # exactly the free shown fits
+    with pytest.raises(tickets.CapacityError):
+        capacity.check_5h_room(conn, cfg, "default", win["free"] + 1, NOW, NOW)

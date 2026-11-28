@@ -349,16 +349,27 @@ def check_5h_room(conn: sqlite3.Connection, cfg: Config, account: str, share_5h:
     after the window's reset."""
     if share_5h <= 1e-12:
         return
-    att = quota.attribution_cached(conn, cfg.pricing, "5h", now=now, stale_after_s=cfg.quota.stale_after_s, account=account)
-    if not (att["utilization_pct"] is not None and not att["stale"] and att["resets_at"] and now < att["resets_at"]) \
-            or starts_at >= att["resets_at"]:
+    room = five_hour_room(conn, cfg, account, now, exclude)
+    if room is None or starts_at >= room["resets_at"]:
         return
-    need = share_5h
-    free = (cfg.tickets.max_sold_5h_pct - att["utilization_pct"]
-            - reserved_5h(conn, account, att, _capacity(att, now), now, exclude) - cfg.tickets.sell_margin_pct)
+    need, free = share_5h, room["free"]
     if need > free + 1e-9:
         raise tickets.FiveHourFull(f"The current 5-hour window has {max(0.0, free):.1f} points free and the pass needs "
-                                    f"{need:.1f}; it resets at {time.strftime('%H:%M', time.gmtime(att['resets_at']))} UTC.", att["resets_at"])
+                                    f"{need:.1f}; it resets at {time.strftime('%H:%M', time.gmtime(room['resets_at']))} UTC.", room["resets_at"])
+
+
+def five_hour_room(conn: sqlite3.Connection, cfg: Config, account: str, now: float, exclude=()) -> dict | None:
+    """Anthropic's current 5-hour window as check_5h_room sees it: points used (Anthropic's figure), reserved by running
+    passes (what they may still draw), the margin, and what is free to sell (may be negative), out of max_sold_5h_pct.
+    None without a fresh 5-hour report or once the window has reset."""
+    att = quota.attribution_cached(conn, cfg.pricing, "5h", now=now, stale_after_s=cfg.quota.stale_after_s, account=account)
+    if not (att["utilization_pct"] is not None and not att["stale"] and att["resets_at"] and now < att["resets_at"]):
+        return None
+    used = att["utilization_pct"]
+    reserved = reserved_5h(conn, account, att, _capacity(att, now), now, exclude)
+    margin = cfg.tickets.sell_margin_pct
+    return {"used": used, "reserved": reserved, "margin": margin, "resets_at": att["resets_at"],
+            "free": cfg.tickets.max_sold_5h_pct - used - reserved - margin}
 
 
 def check_sub_end(conn: sqlite3.Connection, week, ends_at: float, now: float, account: str) -> None:
@@ -484,7 +495,7 @@ def summary(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> 
                  "returned": _returned(conn, cfg, account, ctx.week, att, rate, now) if ctx.week else 0.0,
                  "max_sold_pct": cfg.tickets.max_sold_pct},
         "peak_week": {"start": peak[0], "sold": peak[1]} if peak else None,
-        "five_hour": {"now": tickets.sold_at(conn, account, now),
+        "five_hour": {"now": tickets.sold_at(conn, account, now), "window": five_hour_room(conn, cfg, account, now),
                       "peak_30d": max(tickets.sold_at(conn, account, p) for p in points),
                       "max_sold_5h_pct": cfg.tickets.max_sold_5h_pct},
         "hand_set_7d_pct": hand,
