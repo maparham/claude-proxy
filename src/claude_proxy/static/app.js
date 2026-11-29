@@ -1630,7 +1630,7 @@ function limitsSummary(ls) {
   const top = metered.length ? metered.reduce((a, b) => ((b.exceeded ? 1e9 : b.pct) > (a.exceeded ? 1e9 : a.pct) ? b : a)) : ls[0];
   const v = top.kind === "allowed_models" || top.skipped || top.pct == null ? "—" : `${nf0.format(Math.round(Math.min(100, top.pct)))}${PCT}`;
   const more = ls.length > 1 ? ` <span class="muted">+${nf0.format(ls.length - 1)}</span>` : "";
-  return tipH(`<span${top.exceeded ? ' class="lim-hit"' : ""}>${esc(limitLabel(top))} <span class="num">${v}</span></span>${more}`,
+  return tipH(`<span${top.exceeded ? ' class="lim-hit"' : ""}>${esc(I18N.en[`ksum.${top.kind}`] && !(top.scope && top.scope !== "*") ? t(`ksum.${top.kind}`) : limitLabel(top))} <span class="num">${v}</span></span>${more}`,
     ls.map((l) => `<span class="tip-line">${esc(limitLabel(l))}: ${esc(limitValue(l))}</span>`).join(""));
 }
 // The user's passes and limits as their dashboard shows them, read-only: its buttons act on the signed-in user's own.
