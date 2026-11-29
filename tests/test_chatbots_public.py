@@ -1,5 +1,6 @@
 """Site chatbots (design 2026-11-29). Task 6: app.serve, the request path after authentication, serves a bot through the
 same gate, in-flight registries and request rows as a pass app key. Task 8: the public chat app on bot.rahkar.pro."""
+import asyncio
 import json
 import time
 from types import SimpleNamespace
@@ -144,8 +145,8 @@ def chat_env(penv, anthropic, monkeypatch):
     monkeypatch.setenv("TURNSTILE_SECRET", "ts-secret")
     verified = []
 
-    async def verify(secret, token, ip):
-        verified.append((secret, token, ip))
+    async def verify(secret, token, ip, action=None):
+        verified.append((secret, token, ip, action))
         return token == "ok"
 
     monkeypatch.setattr(public.turnstile, "verify", verify)
@@ -206,7 +207,8 @@ async def test_loader_and_panel(chat_env):
         raw = r.text.split('<script type="application/json" id="cfg">', 1)[1].split("</script>", 1)[0]
         cfg = json.loads(raw)
         assert cfg == {"id": pid, "name": "Blog", "greeting": "Hi there", "color": "#123abc", "lang": "de",
-                       "page_urls": ["https://example.com/a", "https://example.com/b"], "site_key": "site-key"}
+                       "page_urls": ["https://example.com/a", "https://example.com/b"], "site_key": "site-key",
+                       "off": False}
         assert (await c.get(f"/w/{pid}/panel?lang=xx")).text.count('"lang": "en"') == 1
         for name, kind in (("panel.js", "javascript"), ("panel.css", "text/css")):
             r = await c.get(f"/w/static/{name}")
@@ -214,9 +216,16 @@ async def test_loader_and_panel(chat_env):
         assert (await c.get("/w/static/loader.js")).status_code == 404
         assert (await c.get("/w/static/panel.html")).status_code == 404
         assert (await c.get("/w/cb_nope.js")).status_code == 404
+        assert (await c.get("/w/cb_nope/panel")).status_code == 404
+        assert cfg["off"] is False
+        # An off bot keeps its loader and panel: the panel shows the unavailable line, /start refuses.
         store.set_enabled(e.conn, e.bot["id"], e.ids["alice"], False)
-        assert (await c.get(f"/w/{pid}.js")).status_code == 404
-        assert (await c.get(f"/w/{pid}/panel")).status_code == 404
+        assert (await c.get(f"/w/{pid}.js")).status_code == 200
+        r = await c.get(f"/w/{pid}/panel")
+        assert r.status_code == 200 and '"off": true' in r.text
+        r = await c.post(f"/w/{pid}/start", json={"turnstile_token": "ok", "page_url": "https://example.com/a"})
+        assert r.status_code == 409 and r.json()["event"] == "unavailable"
+        assert e.verified == [] and e.conn.execute("SELECT COUNT(*) FROM chatbot_conversations").fetchone()[0] == 0
 
 
 async def test_panel_escapes_its_config(chat_env):
@@ -236,17 +245,22 @@ async def test_start_needs_turnstile(chat_env, monkeypatch):
         r = await c.post(url, json={"turnstile_token": "bad", "page_url": "https://example.com/a"},
                          headers={"cf-connecting-ip": "198.51.100.7"})
         assert r.status_code == 403
-        assert e.verified == [("ts-secret", "bad", "198.51.100.7")]
+        assert e.verified == [("ts-secret", "bad", "198.51.100.7", "chatbot")]
         assert e.conn.execute("SELECT COUNT(*) FROM chatbot_conversations").fetchone()[0] == 0
         await start(c, e.bot)
         [conv] = e.conn.execute("SELECT * FROM chatbot_conversations").fetchall()
         assert conv["bot_id"] == e.bot["id"] and conv["page_url"] == "https://example.com/a" and len(conv["id"]) == 32
         assert "198.51.100.7" not in conv["ip_hash"]
+        # The page is kept only when it is on a verified origin of the bot.
+        for page, kept in (("https://www.example.com/b?x=1", "https://www.example.com/b?x=1"),
+                           ("https://evil.example.net/a", ""), ("javascript:alert(1)", ""), (None, "")):
+            await start(c, e.bot, page=page)
+            assert e.conn.execute("SELECT page_url FROM chatbot_conversations ORDER BY rowid DESC LIMIT 1").fetchone()[0] == kept
         assert (await c.post(url, json={"page_url": "x"})).status_code == 400   # no token at all
         assert (await c.post(url, content=b"not json")).status_code == 400
         assert (await c.post("/w/cb_nope/start", json={"turnstile_token": "ok"})).status_code == 404
 
-        async def down(secret, token, ip):
+        async def down(secret, token, ip, action=None):
             raise public.turnstile.TurnstileUnavailable("down")
 
         monkeypatch.setattr(public.turnstile, "verify", down)
@@ -290,8 +304,12 @@ async def test_forged_or_expired_token(chat_env):
         tampered = body + "." + ("0" if sig[0] != "0" else "1") + sig[1:]
         bot_id, cid, exp = public._b64d(body).split("|")
         secret = await e.gw.db.run(gate.secret)
-        expired = public.make_token(secret, int(bot_id), cid, int(time.time()) - 1)
-        moved = public.make_token(secret, other["id"], cid, int(exp))   # a validly signed token naming another bot
+        token_key, ip_key = public.derive_keys(secret)
+        assert token_key != ip_key and secret not in (token_key, ip_key)
+        assert public.read_token(token_key, token, time.time()) == (e.bot["id"], cid)
+        assert public.read_token(secret, token, time.time()) is None   # signed with the derived key, not the root one
+        expired = public.make_token(token_key, int(bot_id), cid, int(time.time()) - 1)
+        moved = public.make_token(token_key, other["id"], cid, int(exp))   # a validly signed token naming another bot
         for bad in (tampered, theirs, expired, "garbage", "", body + "." + sig[:-2], body + "." + "é" * 64, "é." + sig):
             assert (await say(c, e.bot, bad))[0] == 400, bad
         assert (await say(c, other, moved))[0] == 400   # the conversation is not that bot's
@@ -400,6 +418,8 @@ async def test_translate():
         ("delta", {"t": "Hi"}), ("delta", {"t": "Hi"}), ("done", {"cut": False})]
     assert [x async for x in public.translate(chunks(delta, error, delta, stop))] == [("delta", {"t": "Hi"}), ("done", {"cut": True})]
     assert [x async for x in public.translate(chunks(delta))] == [("delta", {"t": "Hi"}), ("done", {"cut": True})]
+    odd = ("content_block_delta", {"type": "content_block_delta", "delta": "Hi"})   # not a dict: skipped, never raised
+    assert [x async for x in public.translate(chunks(odd, delta, stop))] == [("delta", {"t": "Hi"}), ("done", {"cut": False})]
 
 
 async def test_cf_connecting_ip_used(chat_env):
@@ -434,3 +454,51 @@ async def test_reply_never_claims_claude_code(chat_env):
     assert sent["system"][1]["text"].startswith("You are Blog, the assistant of the website https://example.com.")
     assert "Never call yourself Claude Code or Claude" in sent["system"][1]["text"]
     assert sent["model"] == "claude-sonnet-5" and sent["max_tokens"] == 800
+
+
+async def call_chat(app, path, body, fail_on):
+    """POST to the app as a server would, the visitor gone at the `fail_on`-th message the app sends (0: the response
+    start): the server's send raises, as uvicorn's does (ASGI 2.4)."""
+    sent, got = [], False
+
+    async def receive():
+        nonlocal got
+        if got:
+            await asyncio.sleep(3600)
+        got = True
+        return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+
+    async def send(msg):
+        if len(sent) == fail_on:
+            raise OSError("gone")
+        sent.append(msg)
+
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": path, "raw_path": path.encode(), "root_path": "", "query_string": b"",
+             "headers": [(b"content-type", b"application/json"), (b"host", b"bot.test")], "client": ("192.0.2.1", 1),
+             "server": ("bot.test", 80)}
+    with pytest.raises(Exception):
+        await app(scope, receive, send)
+    return sent
+
+
+@pytest.mark.parametrize("fail_on,text", [(2, REPLY[:8]), (0, "")])
+async def test_disconnect_saves_cut_and_frees(chat_env, fail_on, text):
+    """Gone after the first delta (2: the start and one delta went out), or before the response even started (0)."""
+    e = chat_env
+    async with asgi_client(e.app) as c:
+        token = await start(c, e.bot)
+    sent = await call_chat(e.app, f"/w/{e.bot['public_id']}/chat", {"conversation_token": token, "message": "Hi"}, fail_on)
+    if fail_on:
+        assert sent[1]["body"].startswith(b"event: delta")
+    rows = messages(e.conn, e.bot["id"])
+    assert [(m["role"], m["text"], m["cut"]) for m in rows] == [("user", "Hi", 0), ("assistant", text, 1)]
+    assert counts(e.gw, e.ids["alice"]) == ZERO
+    assert last(e.conn)["complete"] == 0 and last(e.conn)["pass_key_id"] == e.bot["pass_key_id"]
+
+
+def test_chat_listener_keeps_no_addresses(cfg):
+    from claude_proxy.cli import chat_config
+    cfg.chatbots.port = 18082
+    c = chat_config(cfg, object())
+    assert (c.access_log, c.proxy_headers, c.port, c.host) == (False, False, 18082, cfg.listener.host)

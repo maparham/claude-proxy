@@ -235,6 +235,15 @@ async def test_verify_without_an_ip_omits_it(monkeypatch):
     assert "remoteip" not in seen[0].content.decode()
 
 
+async def test_verify_checks_the_action_when_asked(monkeypatch):
+    fake_cloudflare(monkeypatch, lambda r: httpx.Response(200, json={"success": True, "action": "chatbot"}))
+    assert await turnstile.verify("sec", "tok", None, action="chatbot") is True
+    assert await turnstile.verify("sec", "tok", None, action="order") is False
+    assert await turnstile.verify("sec", "tok", None) is True   # existing callers: no action check
+    fake_cloudflare(monkeypatch, lambda r: httpx.Response(200, json={"success": True}))
+    assert await turnstile.verify("sec", "tok", None, action="chatbot") is False
+
+
 async def test_unreachable_cloudflare_raises(monkeypatch):
     def down(request):
         raise httpx.ConnectError("no route")

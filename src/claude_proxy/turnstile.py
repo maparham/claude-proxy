@@ -15,8 +15,9 @@ def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=TIMEOUT_S)
 
 
-async def verify(secret: str, token: str, ip: str | None) -> bool:
-    """Whether Cloudflare accepts the widget's token. Only a literal `"success": true` counts."""
+async def verify(secret: str, token: str, ip: str | None, action: str | None = None) -> bool:
+    """Whether Cloudflare accepts the widget's token. Only a literal `"success": true` counts; with `action`, only a
+    token the widget made for that action (its `data-action`), so one page's token can't open another's door."""
     form = {"secret": secret, "response": token} | ({"remoteip": ip} if ip else {})
     try:
         async with _client() as c:
@@ -26,4 +27,4 @@ async def verify(secret: str, token: str, ip: str | None) -> bool:
         body = r.json()
     except (httpx.HTTPError, ValueError) as e:
         raise TurnstileUnavailable(str(e)) from e
-    return isinstance(body, dict) and body.get("success") is True
+    return isinstance(body, dict) and body.get("success") is True and (action is None or body.get("action") == action)

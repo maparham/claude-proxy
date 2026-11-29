@@ -100,6 +100,7 @@ def visitor_reason(conn, conversation_id: str, ip_h: str, now: float) -> str | N
 
 
 def secret(conn) -> bytes:
-    """The chatbots' signing key (visitor address hashes), 32 random bytes made once and kept in settings."""
+    """The chatbots' root key, 32 random bytes made once and kept in settings. The chat app derives its conversation
+    token and visitor address keys from it (chatbots.public.derive_keys)."""
     conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (SECRET_KEY, secrets.token_hex(32)))
     return bytes.fromhex(conn.execute("SELECT value FROM settings WHERE key=?", (SECRET_KEY,)).fetchone()[0])

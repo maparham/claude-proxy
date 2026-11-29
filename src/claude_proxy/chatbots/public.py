@@ -33,6 +33,7 @@ TOKEN_TTL = 24 * 3600
 _CID = re.compile(r"^[0-9a-f]{32}$")
 _SIG = re.compile(r"^[0-9a-f]{64}$")
 BUSY = (passkeys.REJECT_BOT_INFLIGHT, passkeys.REJECT_BOT_RPM)
+TURNSTILE_ACTION = "chatbot"   # the panel renders its widget with data-action="chatbot"; /start takes no other
 CSP = ("frame-ancestors {ancestors}; default-src 'self'; script-src 'self' https://challenges.cloudflare.com; "
        "frame-src https://challenges.cloudflare.com; style-src 'self'; connect-src 'self'")
 
@@ -45,16 +46,21 @@ def _b64d(s: str) -> str:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode()
 
 
-def _sign(secret: bytes, payload: str) -> str:
-    return hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
+def _sign(key: bytes, payload: str) -> str:
+    return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def make_token(secret: bytes, bot_id: int, conversation_id: str, expires_at: int) -> str:
+def derive_keys(secret: bytes) -> tuple[bytes, bytes]:
+    """(conversation-token key, visitor-address key) from gate.secret: one key never does both jobs."""
+    return (hmac.new(secret, b"token", hashlib.sha256).digest(), hmac.new(secret, b"ip", hashlib.sha256).digest())
+
+
+def make_token(key: bytes, bot_id: int, conversation_id: str, expires_at: int) -> str:
     payload = f"{bot_id}|{conversation_id}|{expires_at}"
-    return _b64e(payload) + "." + _sign(secret, payload)
+    return _b64e(payload) + "." + _sign(key, payload)
 
 
-def read_token(secret: bytes, token, now: float) -> tuple[int, str] | None:
+def read_token(key: bytes, token, now: float) -> tuple[int, str] | None:
     """(bot id, conversation id) of a token this gateway signed and that has not expired, else None."""
     if not isinstance(token, str) or token.count(".") != 1:
         return None
@@ -65,7 +71,7 @@ def read_token(secret: bytes, token, now: float) -> tuple[int, str] | None:
         payload = _b64d(body)
     except (binascii.Error, UnicodeDecodeError, ValueError):
         return None
-    if not hmac.compare_digest(_sign(secret, payload), sig):
+    if not hmac.compare_digest(_sign(key, payload), sig):
         return None
     parts = payload.split("|")
     if len(parts) != 3 or not parts[0].isdigit() or not parts[2].isdigit() or not _CID.match(parts[1]):
@@ -104,8 +110,8 @@ async def translate(body_iter) -> AsyncIterator[tuple[str, dict]]:
                 stopped = True
                 break
             if kind == "content_block_delta":
-                delta = data.get("delta") or {}
-                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str) and delta["text"]:
+                delta = data.get("delta")
+                if isinstance(delta, dict) and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str) and delta["text"]:
                     yield "delta", {"t": delta["text"]}
     yield "done", {"cut": not stopped}
 
@@ -149,14 +155,32 @@ async def _drain(r: Response) -> None:
             await it.aclose()
 
 
-def _admit(conn, cfg, public_id: str, bot_id: int, cid: str, message: str, ip: str, secret: bytes, now: float):
+class _Reply(StreamingResponse):
+    """A streamed reply that is always finished: Starlette leaves the body generator suspended (or never started, when
+    the visitor is gone before the response starts) on a disconnect, and only its `finally` closes the relay."""
+
+    def __init__(self, content, finish, **kw):
+        super().__init__(content, **kw)
+        self._finish = finish
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                await self._finish()
+
+
+def _admit(conn, cfg, public_id: str, bot_id: int, cid: str, message: str, ip: str, ip_key: bytes, now: float):
     """One visitor message past its token: ("bad",) when the token's bot or conversation is not this bot's; ("refuse",
     event) after noting the reason; else ("go", principal, body) with the user message saved."""
     bot = store.by_public_id(conn, public_id)
     if bot is None or bot["id"] != bot_id or conn.execute(
             "SELECT 1 FROM chatbot_conversations WHERE id=? AND bot_id=?", (cid, bot_id)).fetchone() is None:
         return ("bad",)
-    ip_h = gate.ip_hash(secret, ip, now)
+    ip_h = gate.ip_hash(ip_key, ip, now)
 
     def refuse(event: str, reason: str):
         store.note_refusal(conn, bot_id, reason, now)
@@ -187,16 +211,16 @@ def create_chat_app(gw) -> FastAPI:
         raise RuntimeError("chatbots/static: loader.js needs the /*BOT*/null slot and panel.html the /*CFG*/ slot")
     assets = {name: (STATIC / name).read_bytes() for name in ASSETS}
     dashboard = _origin(cfg.listener.dashboard_url)
-    secret_box: list[bytes] = []
+    keys_box: list[tuple[bytes, bytes]] = []
 
-    async def secret() -> bytes:
-        if not secret_box:
-            secret_box.append(await gw.db.run(gate.secret))
-        return secret_box[0]
+    async def keys() -> tuple[bytes, bytes]:
+        if not keys_box:
+            keys_box.append(derive_keys(await gw.db.run(gate.secret)))
+        return keys_box[0]
 
-    async def live_bot(public_id: str) -> dict | None:
-        bot = await gw.db.run(store.by_public_id, public_id)
-        return bot if bot is not None and bot["enabled"] else None
+    async def known_bot(public_id: str) -> dict | None:
+        # An off bot keeps its loader and panel (the panel shows the unavailable line): the snippet stays on the site.
+        return await gw.db.run(store.by_public_id, public_id)
 
     async def json_body(request: Request) -> dict | None:
         raw = await read_body(request, MAX_BODY)
@@ -217,7 +241,7 @@ def create_chat_app(gw) -> FastAPI:
 
     @app.get("/w/{public_id}.js")
     async def loader_js(public_id: str, request: Request):
-        bot = await live_bot(public_id)
+        bot = await known_bot(public_id)
         if bot is None:
             return PlainTextResponse("Not found.", status_code=404)
         spec = json.dumps({"id": bot["public_id"], "panel": f"{base(request)}/w/{bot['public_id']}/panel"})
@@ -226,13 +250,13 @@ def create_chat_app(gw) -> FastAPI:
 
     @app.get("/w/{public_id}/panel")
     async def panel_html(public_id: str, request: Request):
-        bot = await live_bot(public_id)
+        bot = await known_bot(public_id)
         if bot is None:
             return PlainTextResponse("Not found.", status_code=404)
         pages = await gw.db.run(crawl.active_pages, bot)
         conf = {"id": bot["public_id"], "name": bot["name"], "greeting": bot["greeting"], "color": bot["color"],
                 "lang": _lang(request.query_params.get("lang")), "page_urls": prompt.page_urls(pages),
-                "site_key": cfg.tickets.turnstile_site_key}
+                "site_key": cfg.tickets.turnstile_site_key, "off": not bot["enabled"]}
         # Inside a <script>: no "<", ">" or "&" in it, so the greeting can never close the tag.
         raw = json.dumps(conf, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         ancestors = " ".join([*bot["verified"], *([dashboard] if dashboard else [])]) or "'none'"
@@ -242,9 +266,11 @@ def create_chat_app(gw) -> FastAPI:
 
     @app.post("/w/{public_id}/start")
     async def start(public_id: str, request: Request):
-        bot = await live_bot(public_id)
+        bot = await known_bot(public_id)
         if bot is None:
             return _error(404, "No such bot.")
+        if not bot["enabled"]:   # the panel shows the unavailable line
+            return JSONResponse({"error": "The assistant is off.", "event": "unavailable"}, status_code=409)
         body = await json_body(request)
         if body is None or not isinstance(body.get("turnstile_token"), str) or not body["turnstile_token"]:
             return _error(400, "Send the challenge's token.")
@@ -253,21 +279,22 @@ def create_chat_app(gw) -> FastAPI:
             return _error(503, "The challenge is not set up.")
         ip = _client_ip(request)
         try:
-            ok = await turnstile.verify(ts_secret, body["turnstile_token"], ip)
+            ok = await turnstile.verify(ts_secret, body["turnstile_token"], ip, action=TURNSTILE_ACTION)
         except turnstile.TurnstileUnavailable:
             return _error(503, "The challenge could not be checked; try again.")
         if not ok:
             return _error(403, "The challenge failed.")
         page = body.get("page_url")
-        page = page[:2000] if isinstance(page, str) and page.startswith(("https://", "http://")) else None
+        # Kept only when it is on one of the bot's verified sites: never an address a caller made up.
+        page = page[:2000] if isinstance(page, str) and _origin(page) in bot["verified"] else ""
         now = time.time()
-        key = await secret()
+        token_key, ip_key = await keys()
 
         def begin(conn):
-            return store.start_conversation(conn, bot["id"], page, gate.ip_hash(key, ip, now), now)
+            return store.start_conversation(conn, bot["id"], page, gate.ip_hash(ip_key, ip, now), now)
 
         cid = await gw.db.run(begin)
-        return {"conversation_token": make_token(key, bot["id"], cid, int(now) + TOKEN_TTL)}
+        return {"conversation_token": make_token(token_key, bot["id"], cid, int(now) + TOKEN_TTL)}
 
     @app.post("/w/{public_id}/chat")
     async def chat(public_id: str, request: Request):
@@ -276,15 +303,15 @@ def create_chat_app(gw) -> FastAPI:
             return _error(400, "Send JSON.")
         lang = _lang(body.get("lang"))
         now = time.time()
-        key = await secret()
-        claim = read_token(key, body.get("conversation_token"), now)
+        token_key, ip_key = await keys()
+        claim = read_token(token_key, body.get("conversation_token"), now)
         if claim is None:
             return _error(400, "This conversation has ended; start a new one.")
         message = body.get("message")
         if not isinstance(message, str) or not message.strip() or len(message) > MAX_MESSAGE:
             return _error(400, f"Write a message of 1-{MAX_MESSAGE} characters.")
         bot_id, cid = claim
-        verdict = await gw.db.run(_admit, cfg, public_id, bot_id, cid, message, _client_ip(request), key, now)
+        verdict = await gw.db.run(_admit, cfg, public_id, bot_id, cid, message, _client_ip(request), ip_key, now)
         if verdict[0] == "bad":
             return _error(400, "This conversation has ended; start a new one.")
         if verdict[0] == "refuse":
@@ -313,31 +340,38 @@ def create_chat_app(gw) -> FastAPI:
             await upstream.aclose()
             return await refused("upstream_error", "unavailable")
 
+        text: list[str] = []
+        state = {"cut": True, "finished": False}
+
+        async def finish() -> None:
+            # Once, however the reply ends: the relay closed (serve records the request, frees its slots), then the
+            # turn saved, shielded, so a visitor closing the panel mid-reply still leaves it in the history, as cut.
+            if state["finished"]:
+                return
+            state["finished"] = True
+            try:
+                await upstream.aclose()
+            finally:
+                await asyncio.shield(gw.db.run(store.add_message, cid, "assistant", "".join(text), time.time(),
+                                               None, state["cut"]))
+
         async def stream():
-            text: list[str] = []
-            cut = True
             try:
                 ev = first
                 while True:
                     name, data = ev
-                    if name == "delta":
-                        text.append(data["t"])
-                    else:
-                        cut = data["cut"]
                     yield _sse(name, data)
+                    # Past the yield, the event went out: the turn saved is what the visitor was sent.
                     if name == "done":
+                        state["cut"] = data["cut"]
                         break
+                    text.append(data["t"])
                     ev = await events.__anext__()
             finally:
-                try:
-                    await upstream.aclose()
-                finally:
-                    # Shielded: a visitor closing the panel mid-reply still leaves the turn in the history, as cut.
-                    await asyncio.shield(gw.db.run(store.add_message, cid, "assistant", "".join(text), time.time(),
-                                                   None, cut))
+                await finish()
 
-        return StreamingResponse(stream(), media_type="text/event-stream",
-                                 headers={"cache-control": "no-store", "x-accel-buffering": "no"})
+        return _Reply(stream(), finish, media_type="text/event-stream",
+                      headers={"cache-control": "no-store", "x-accel-buffering": "no"})
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                    include_in_schema=False)

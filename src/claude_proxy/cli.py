@@ -297,6 +297,14 @@ def cmd_serve(args, cfg):
     asyncio.run(_serve(cfg))
 
 
+def chat_config(cfg: Config, app):
+    """The chat app's listener. No access log and no X-Forwarded-For: visitors' addresses are never written anywhere
+    (they are kept only hashed, chatbots.gate.ip_hash), and the app reads Cloudflare's header itself."""
+    import uvicorn
+    return uvicorn.Config(app, host=cfg.listener.host, port=cfg.chatbots.port, log_level="info", access_log=False,
+                          proxy_headers=False)
+
+
 async def _serve(cfg: Config):
     import uvicorn
     from .app import create_app
@@ -311,8 +319,7 @@ async def _serve(cfg: Config):
     chat = None
     if cfg.chatbots.enabled and cfg.chatbots.port:
         from .chatbots.public import create_chat_app
-        chat = uvicorn.Server(uvicorn.Config(create_chat_app(gw), host=cfg.listener.host, port=cfg.chatbots.port,
-                                             log_level="info"))
+        chat = uvicorn.Server(chat_config(cfg, create_chat_app(gw)))
     # The dashboard runs on its own thread and event loop, with its own connection and HTTP client: its pages run
     # long synchronous aggregates, and on the proxy's loop they would stall every request and stream in flight.
     dash_conn = db.get_conn(cfg.db.path)
