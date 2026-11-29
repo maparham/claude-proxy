@@ -272,6 +272,7 @@ ROW_STUBS = UI_STUBS + """
 var t = (k, v = {}) => `${k}${JSON.stringify(v)}`, bdi = esc, iso = (v) => v, nf0 = new Intl.NumberFormat("en-US");
 var lengthName = (len) => `L:${len}`, fmtDurLong = (s) => `S:${s}`, fmtPrice = (v) => `$${v}`, money = (a, c) => `${a} ${c}`;
 var fmtNum = (v) => `${v}`, stateBadge = (s) => `[${s}]`, weekCell = () => "W", bonusDays = () => 0, S = { tickets: { lengths: { day: 1, week: 7 } } };
+var manyAccounts = () => false, acctLabel = (a) => `A:${a}`;
 """
 
 
@@ -287,6 +288,18 @@ def test_pass_list_rows_split_the_period_and_show_the_duration(tmp_path):
     assert "trial.short" not in trial and "S:3600" in trial and "<div" not in trial.split('<div class="row-actions"')[0]
     assert "L:week" in paid and "<td class=\"nowrap\">D0</td>" in paid and "D604800" in paid and "$10" in paid
     assert "[waiting]" in waiting and "S:3600" in waiting and 'data-cact="5"' in waiting and "D99" in waiting
+    assert "A:" not in paid
+
+
+def test_pass_list_rows_name_the_subscription_with_many_accounts(tmp_path):
+    """With two or more subscriptions the list spans them all, so each pass row names its own; a waiting trial has none."""
+    from tests.test_tickets_web import _app_fn
+    week = '{ id: 2, user_id: 2, user_name: "alice", tier: "lite", share_pct: 20, length: "week", starts_at: 0, ends_at: 604800, effective_end: 604800, amount: 9, currency: "EUR", usd: 10, state: "active", bonuses: [], account: "second" }'
+    claim = '{ id: 5, user_name: "bob", tier: "lite", label: "Lite", share_pct: 20, expires_at: 99, duration_min: 60, granted_by_name: "admin" }'
+    paid, waiting = _app_fn(tmp_path, ["ticketRow", "claimRow", "passDuration", "tokensInline"],
+                            ROW_STUBS + f"manyAccounts = () => true; var out = [ticketRow({week}), claimRow({claim})];")
+    assert '<td class="nowrap">A:second</td>' in paid
+    assert paid.count("<td") == waiting.count("<td")
 
 
 async def test_statusline_names_the_pass_it_measures(env):

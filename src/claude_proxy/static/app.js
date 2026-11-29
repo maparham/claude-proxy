@@ -141,9 +141,10 @@ const withSource = (path) => (sourcesOn().length > 1 && BY_SOURCE.test(path) && 
 // The usage views' reads go through usageApi; other views (tickets, orders, dialogs) read everything, whatever the switch.
 const usageApi = (path) => api(withSource(path));
 
-// The admin's views of one subscription account, the header picker's (S.acct): its quota, capacity, passes and requests.
+// The admin's views of one subscription account, the header picker's (S.acct): its quota, capacity and requests. The
+// passes list spans every account, filtered on the page (S.ticketAcct, the header's pick until changed there).
 // A user's page (#user/<id>) spans every account, as a user does; a non-admin's views never name one.
-const PER_ACCOUNT = /^\/api\/(overview|series|models|heatmap|sessions|errors|requests|quota\/timeline|admin\/capacity|admin\/tickets(\?|$)|admin\/subscription|session)/;
+const PER_ACCOUNT = /^\/api\/(overview|series|models|heatmap|sessions|errors|requests|quota\/timeline|admin\/capacity|admin\/subscription|session)/;
 const USER_SPANS = /^\/api\/(overview|series|models|heatmap|sessions|errors|requests)/;
 const withAccount = (path) => (S.acct && isAdmin() && PER_ACCOUNT.test(path) && !(S.tab === "user" && USER_SPANS.test(path)) && !/[?&]account=/.test(path)
   ? `${path}${path.includes("?") ? "&" : "?"}account=${encodeURIComponent(S.acct)}` : path);
@@ -701,6 +702,7 @@ async function refreshSession() {
 $("#acct-pick").onchange = (e) => {
   try { localStorage.setItem("cp-account", e.target.value); } catch { /* private mode */ }
   setAccounts(S.accounts);
+  S.ticketAcct = undefined;   // the passes list follows the new pick
   render();
   refreshSession();
 };
@@ -1696,6 +1698,10 @@ async function renderTickets(main) {
   // A state no row has any more (its last row cancelled) has no option in the select: show every state instead of none.
   if (S.ticketState && !(S.ticketState === "waiting" ? claims.length : tickets.some((tk) => tk.state === S.ticketState))) S.ticketState = "";
   const w = cap.week, f = cap.five_hour;
+  // Every account's passes come back; the Subscription filter starts on the header's pick (S.acct).
+  const many = manyAccounts();
+  const accts = [...new Set([...(S.accounts || []).map((a) => a.account), ...tickets.map((tk) => tk.account).filter(Boolean)])];
+  let acctF = many ? (S.ticketAcct ?? S.acct ?? "") : "";
   // The week's 100 points, piece by piece; each piece and its legend chip carry the same tip, on hover or tap.
   // Over 100 (an oversold week) the bar spans max_sold_pct points, so free beyond Anthropic's week still fits.
   const pieces = [["used", w.used], ["reserved", w.reserved], ["margin", w.margin], ["free", w.free], ["headroom", Math.max(0, 100 - w.max_sold_pct)]];
@@ -1735,6 +1741,7 @@ async function renderTickets(main) {
     </div>
     <div class="controls"><button class="btn primary" id="grant">${t("tk.grant")}</button>
       <select id="ticket-user"><option value="">${t("tk.all_users")}</option>${users.filter((u) => u.ticket && u.ticket.has_tickets).map((u) => `<option value="${u.id}" ${S.ticketUser === u.id ? "selected" : ""}>${esc(u.name)}</option>`).join("")}${(deleted_users || []).map((n) => `<option value="d:${esc(n)}" ${S.ticketUser === `d:${n}` ? "selected" : ""}>${esc(t("tk.deleted_name", { name: n }))}</option>`).join("")}</select>
+      ${many ? `<select id="ticket-acct"><option value="">${t("tk.all_accounts")}</option>${accts.map((a) => `<option value="${esc(a)}" ${acctF === a ? "selected" : ""}>${esc(acctLabel(a))}</option>`).join("")}</select>` : ""}
       <select id="ticket-state"><option value="">${t("tk.all_states")}</option>${[...new Set([...(claims.length ? ["waiting"] : []), ...tickets.map((tk) => tk.state)])].map((st) => `<option value="${esc(st)}" ${S.ticketState === st ? "selected" : ""}>${esc(I18N.en[`state.${st}`] ? t(`state.${st}`) : st)}</option>`).join("")}</select>
       ${searchBox("ticket-q", S.ticketQ, t("tk.search"))}</div>
     <div class="card table-wrap" id="tk-list"></div>
@@ -1758,11 +1765,11 @@ async function renderTickets(main) {
   const fill = () => {
     const q = (S.ticketQ || "").trim().toLowerCase();
     const hit = (x) => !q || [x.user_name, x.note, x.tier].some((v) => (v || "").toLowerCase().includes(q));
-    const shown = tickets.filter((tk) => (!S.ticketState || tk.state === S.ticketState) && hit(tk));
+    const shown = tickets.filter((tk) => (!acctF || tk.account === acctF) && (!S.ticketState || tk.state === S.ticketState) && hit(tk));
     const waiting = claims.filter((c) => (!S.ticketState || S.ticketState === "waiting") && hit(c));
     const list = $("#tk-list");
-    list.innerHTML = `<table class="data"><thead><tr><th>${t("app.user")}</th><th>${t("price.tier")}</th><th>${t("tk.start")}</th><th>${t("tk.end")}</th><th>${t("tk.duration")}</th><th class="r">${t("tk.paid")}</th><th>${t("tk.state")}</th><th class="r">${t("tk.this_week")}${tipI("week_col")}</th><th class="r">${t("pass.tokens")}${tipI("weighted")}</th><th>${t("tk.bonuses")}</th><th>${t("tk.note")}</th><th></th></tr></thead>
-      <tbody>${foldRows([...waiting.map(claimRow), ...shown.map(ticketRow)]) || `<tr><td colspan="12" class="muted">${t(tickets.length || claims.length ? "search.none" : "tk.none")}</td></tr>`}</tbody></table>${moreButton(waiting.length + shown.length)}`;
+    list.innerHTML = `<table class="data"><thead><tr><th>${t("app.user")}</th><th>${t("price.tier")}</th>${many ? `<th>${t("tk.account")}</th>` : ""}<th>${t("tk.start")}</th><th>${t("tk.end")}</th><th>${t("tk.duration")}</th><th class="r">${t("tk.paid")}</th><th>${t("tk.state")}</th><th class="r">${t("tk.this_week")}${tipI("week_col")}</th><th class="r">${t("pass.tokens")}${tipI("weighted")}</th><th>${t("tk.bonuses")}</th><th>${t("tk.note")}</th><th></th></tr></thead>
+      <tbody>${foldRows([...waiting.map(claimRow), ...shown.map(ticketRow)]) || `<tr><td colspan="${many ? 13 : 12}" class="muted">${t(tickets.length || claims.length ? "search.none" : "tk.none")}</td></tr>`}</tbody></table>${moreButton(waiting.length + shown.length)}`;
     wireMore(list);
     list.querySelectorAll("[data-tact]").forEach((b) => b.addEventListener("click", () => ticketAction(b.dataset.tact, tickets.find((x) => x.id === +b.dataset.id), tickets)));
     list.querySelectorAll("[data-cact]").forEach((b) => b.addEventListener("click", () => cancelClaim(claims.find((x) => x.id === +b.dataset.cact))));
@@ -1772,6 +1779,7 @@ async function renderTickets(main) {
   $("#sub-end-edit").onclick = (e) => { e.preventDefault(); subscriptionDialog().catch(() => {}); };
   $("#ticket-user").onchange = (e) => { const v = e.target.value; S.ticketUser = !v ? null : v.startsWith("d:") ? v : +v; render(); };
   $("#ticket-state").onchange = (e) => { S.ticketState = e.target.value; fill(); };
+  if (many) $("#ticket-acct").onchange = (e) => { S.ticketAcct = acctF = e.target.value; fill(); };
   wireSearch($("#ticket-q"), (v) => { S.ticketQ = v; fill(); });
 }
 // A pass's points of this week: used of its part, over it in red (borrowing, or Anthropic's whole-point rounding), and
@@ -1799,7 +1807,7 @@ function ticketRow(tk) {
   const live = tk.state === "active" || tk.state === "used_up" || tk.state === "queued";
   const bonus = tk.bonuses.filter((b) => !b.cancelled_at).map((b) => `${b.share_pct ? `+${fmtShare(b.share_pct)}` : ""}${b.share_pct && b.extra_days ? " " : ""}${b.extra_days ? t("tk.plus_days", { n: nf0.format(b.extra_days) }) : ""}`).join(t("app.list_sep"));
   return `<tr><td><b>${bdi(tk.user_name)}</b>${tk.user_id == null ? ` <span class="badge">${t("tk.deleted")}</span>` : ""}</td>
-    <td class="nowrap">${tierName(tk.tier, tk.tier)} <span class="muted">${fmtShare(tk.share_pct)}</span></td>
+    <td class="nowrap">${tierName(tk.tier, tk.tier)} <span class="muted">${fmtShare(tk.share_pct)}</span></td>${manyAccounts() ? `<td class="nowrap">${tk.account ? bdi(acctLabel(tk.account)) : `<span class="muted">—</span>`}</td>` : ""}
     <td class="nowrap">${fmtDate(tk.starts_at)}</td>
     <td class="nowrap">${fmtDate(tk.effective_end)}${bonusDays(tk) ? ` <span class="muted">${t("tk.bonus_days", { n: nf0.format(bonusDays(tk)) })}</span>` : ""}</td>
     <td class="nowrap">${passDuration(tk.length, tk.ends_at - tk.starts_at)}</td>
@@ -1813,7 +1821,7 @@ function ticketRow(tk) {
 function claimRow(c) {
   const none = `<td class="r muted">—</td>`;
   return `<tr><td><b>${bdi(c.user_name)}</b></td>
-    <td class="nowrap">${tierName(c.tier, c.label || c.tier)} <span class="muted">${c.share_pct == null ? "—" : fmtShare(c.share_pct)}</span></td>
+    <td class="nowrap">${tierName(c.tier, c.label || c.tier)} <span class="muted">${c.share_pct == null ? "—" : fmtShare(c.share_pct)}</span></td>${manyAccounts() ? `<td class="muted">—</td>` : ""}
     <td class="nowrap muted">${t("tk.trial_start_by", { date: fmtDate(c.expires_at) })}</td><td class="muted">—</td><td class="nowrap">${fmtDurLong(c.duration_min * 60)}</td>${none}
     <td class="nowrap">${stateBadge("waiting")}</td>${none}${none}<td class="muted">—</td><td class="muted nowrap">${c.granted_by_name ? t("tk.trial_granted_by", { name: bdi(c.granted_by_name) }) : t("tk.trial_self")}</td>
     <td class="nowrap"><div class="row-actions" style="flex-wrap:nowrap"><button class="btn small danger" data-cact="${c.id}">${t("app.cancel_ticket")}</button></div></td></tr>`;
