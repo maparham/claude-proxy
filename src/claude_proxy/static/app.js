@@ -521,7 +521,6 @@ function limitsCompact(ls, oneWeek) {
 
 const VIEWS = {
   overview: { render: renderOverview },
-  usage: { render: renderUsage },
   users: { render: renderUsers, admin: true },
   tickets: { render: renderTickets, admin: true, feature: "tickets" },
   orders: { render: renderOrders, admin: true, feature: "tickets" },
@@ -531,8 +530,7 @@ const VIEWS = {
   authorize: { render: renderAuthorize, hidden: true },   // #authorize/<code>, opened by gclaude or claude-gateway on
   quota: { render: renderQuota, admin: true },
   accounts: { render: renderAccounts, admin: true },
-  models: { render: renderModels },
-  activity: { render: renderActivity },
+  usage: { render: renderUsage },   // its sub-tabs: history, models, activity (#usage/models)
   sessions: { render: renderSessions },
   errors: { render: renderErrors },
   audit: { render: renderAudit, admin: true },
@@ -577,7 +575,7 @@ function subTabs(main, view) {
   show(panes.some((p) => p.dataset.sub === S.sub[view]) ? S.sub[view] : panes[0].dataset.sub);
 }
 // All | Claude Code | Apps on the usage views, first in the view's controls row; the views' calls carry it (withSource).
-const SOURCE_VIEWS = new Set(["overview", "usage", "users", "user", "models", "activity", "sessions", "errors"]);
+const SOURCE_VIEWS = new Set(["overview", "usage", "users", "user", "sessions", "errors"]);
 function sourceSwitch(main, view) {
   if (sourcesOn().length < 2 || !SOURCE_VIEWS.has(Object.keys(VIEWS).find((k) => VIEWS[k] === view))) return;
   const box = document.createElement("span");
@@ -1539,7 +1537,21 @@ function sumPoints(points) {
   }
   return tot;
 }
+// Usage: the history chart, models & cache and the activity heatmap as sub-tabs. Unlike subTabs' panes, only the open
+// one is fetched and drawn (a chart drawn hidden has no size); picking another re-renders the view.
+const USAGE_SUBS = { history: renderUsageHistory, models: renderModels, activity: renderActivity };
 async function renderUsage(main) {
+  const k = USAGE_SUBS[S.sub.usage] ? S.sub.usage : "history";
+  S.sub.usage = k;
+  main.innerHTML = `<section class="view"><h2>${t("tab.usage")}</h2><div class="subview"><nav class="subnav" role="tablist" aria-orientation="vertical">${Object.keys(USAGE_SUBS).map((s) =>
+    `<button type="button" role="tab" data-usub="${s}" aria-selected="${s === k}">${esc(t(`usage.sub_${s}`))}</button>`).join("")}</nav><div class="subpanes"></div></div></section>`;
+  main.querySelector(".subnav").onclick = (e) => {
+    const b = e.target.closest("[data-usub]"); if (!b || b.dataset.usub === S.sub.usage) return;
+    S.sub.usage = b.dataset.usub; history.replaceState(null, "", `#usage/${b.dataset.usub}`); render();
+  };
+  await USAGE_SUBS[k](main.querySelector(".subpanes"));
+}
+async function renderUsageHistory(main) {
   const p = S.prefs;
   const splits = isAdmin() ? [["user", t("usage.by_user")], ["model", t("usage.by_model")], ["provider", t("usage.by_provider"), "split:provider"]] : [["model", t("usage.by_model")], ["provider", t("usage.by_provider"), "split:provider"]];
   if (!isAdmin() && p.split === "user") p.split = "model";
@@ -1549,8 +1561,7 @@ async function renderUsage(main) {
   const tooCoarse = (g) => days / { hour: 1 / 24, day: 1, week: 7 }[g] < 4;
   const gran = tooCoarse(p.granularity) ? "hour" : p.granularity;
   const [d, ov] = await Promise.all([usageApi(`/api/series?range=${p.range}&granularity=${gran}&split=${p.split}&tz_offset=${tzOffset()}`), isAdmin() ? null : usageApi("/api/overview")]);
-  main.innerHTML = `<section class="view"><h2>${t("tab.usage")}</h2>
-    <p class="lede">${t(isAdmin() ? "usage.lede_admin" : "usage.lede_user", { weighted: tipT(t("metric.weighted"), "weighted"), raw: tipT(t("metric.raw"), "raw"), ref: esc(refModel()) })}</p>
+  main.innerHTML = `<p class="lede">${t(isAdmin() ? "usage.lede_admin" : "usage.lede_user", { weighted: tipT(t("metric.weighted"), "weighted"), raw: tipT(t("metric.raw"), "raw"), ref: esc(refModel()) })}</p>
     <div class="controls">
       ${seg("range", [["1d", t("range.1d")], ["7d", t("range.7d")], ["30d", t("range.30d")], ["90d", t("range.90d")], ["365d", t("range.365d")]], p.range)}
       ${seg("granularity", ["hour", "day", "week"].map((g) => [g, t(`gran.${g}`), null, tooCoarse(g)]), gran)}
@@ -1559,7 +1570,7 @@ async function renderUsage(main) {
     </div>
     <div class="card"><h3>${t(`usage.per_${gran}`, { metric: esc(METRICS[p.metric]) })}</h3><p class="sub" id="usage-hint">${t("usage.zoom")}</p>
       <div class="chart tall" id="usage-chart"></div><div id="usage-table"></div></div>
-    ${ov ? `<div style="margin-top:16px">${usageTiles(ov, sumPoints(d.points))}</div>` : ""}</section>`;
+    ${ov ? `<div style="margin-top:16px">${usageTiles(ov, sumPoints(d.points))}</div>` : ""}`;
   wireSegs(main, render);
   if (!d.points.length) { $("#usage-chart").outerHTML = `<p class="muted">${t("usage.none")}</p>`; return; }
   const { keys, times, series } = stackedTime($("#usage-chart"), d.points, p.metric, p.split, gran);
@@ -3245,14 +3256,13 @@ async function renderModels(main) {
   const mm = p.modelMetric;
   const provLabel = (k) => (!isAdmin() ? `${t("models.api_equiv", { p: k === "anthropic" ? "Claude" : bdi(k) })}${tipI("provider_sub")}`
     : k === "anthropic" ? `${t("models.claude_sub")}${tipI("provider_sub")}` : `${t("models.own_key", { p: bdi(k) })}${tipI("provider_own")}`);
-  main.innerHTML = `<section class="view"><h2>${t("tab.models")}</h2>
-    <p class="lede">${isAdmin() ? t("models.lede_admin") : t("models.lede_user")}</p>
+  main.innerHTML = `<p class="lede">${isAdmin() ? t("models.lede_admin") : t("models.lede_user")}</p>
     <div class="controls">${seg("range", [["7d", t("range.7d")], ["30d", t("range.30d")], ["90d", t("range.90d")], ["365d", t("range.365d")]], p.range === "1d" ? "7d" : p.range)} ${seg("modelMetric", [["cost_usd", t("models.m_cost"), "metric:cost_usd"], ["weighted", t("models.m_weighted"), "metric:weighted"], ["raw", t("metric.raw"), "metric:raw"], ["requests", t("metric.requests"), "metric:requests"]], mm)}</div>
     <div class="tiles">${Object.entries(d.providers).map(([k, v]) => `<div class="card tile"><div class="label">${provLabel(k)}</div><div class="value">${fmtUsd(v.cost_usd)}</div><div class="foot">${t("models.tile_foot", { r: fmtNum(v.requests), n: fmtNum(v.raw) })}</div></div>`).join("")}</div>
     <div class="grid cols-2">
       <div class="card"><h3>${t("models.by_model", { metric: esc(METRICS[mm]) })}</h3><p class="sub">${t("models.largest")}</p><div class="chart" id="m-bars"></div></div>
       <div class="card"><h3>${t("models.cache_title")}${tipI("cache_ratio")}</h3><p class="sub">${t("models.daily")} <code>${esc(d.formula)}</code></p><div class="chart" id="m-cache"></div></div>
-    </div></section>`;
+    </div>`;
   wireSegs(main, render);
   const o = baseOption();
   const models = d.models.slice(0, 12).reverse();
@@ -3280,9 +3290,9 @@ async function renderModels(main) {
 async function renderActivity(main) {
   const p = S.prefs;
   const d = await usageApi(`/api/heatmap?range=${p.range === "1d" ? "7d" : p.range}&tz_offset=${tzOffset()}`);
-  main.innerHTML = `<section class="view"><h2>${t("tab.activity")}</h2><p class="lede">${t("act.lede")}</p>
+  main.innerHTML = `<p class="lede">${t("act.lede")}</p>
     <div class="controls">${seg("range", [["7d", t("range.7d")], ["30d", t("range.30d")], ["90d", t("range.90d")], ["365d", t("range.365d")]], p.range === "1d" ? "7d" : p.range)}</div>
-    <div class="card heat-wrap"><div class="chart" id="heat"></div></div></section>`;
+    <div class="card heat-wrap"><div class="chart" id="heat"></div></div>`;
   wireSegs(main, render);
   heatmap($("#heat"), d.cells);
 }
@@ -3581,6 +3591,8 @@ function route() {
   if (pm) { S.tab = "overview"; S.paymentId = +pm[1]; history.replaceState(null, "", "#overview"); return true; }
   const pl = /^paylink\/([A-Za-z0-9_-]{1,64})$/.exec(h);
   if (pl) { S.tab = "overview"; S.payLink = pl[1]; forgetPayLink(); history.replaceState(null, "", "#overview"); return true; }
+  // #models and #activity were tabs of their own before they became Usage's sub-tabs.
+  if (h === "models" || h === "activity") { S.tab = "usage"; S.sub.usage = h; history.replaceState(null, "", `#usage/${h}`); return true; }
   const sm = /^([a-z]+)\/([a-z]+)$/.exec(h);   // a sub-tab: #referrals/history
   if (sm && VIEWS[sm[1]] && !VIEWS[sm[1]].hidden) { S.tab = sm[1]; S.sub[sm[1]] = sm[2]; return true; }
   if (VIEWS[h] && !VIEWS[h].hidden) { S.tab = h; return true; }
