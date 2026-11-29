@@ -1872,7 +1872,7 @@ function grantDialog(users, pre = null) {
     if (!f.account) return;
     const pick = chosen || p.account;
     const name = (r) => esc(t(r.fits ? "tk.account_free" : "tk.account_misfit", { label: acctLabel(r.account), v: new Intl.NumberFormat(LOC, { maximumFractionDigits: 2 }).format(r.free_pro_weeks), reason: errMsg(r.reason || "") }));
-    f.account.innerHTML = (pick ? "" : `<option value="" selected>—</option>`) +
+    f.account.innerHTML = (pick ? "" : `<option value="" selected>${t("tk.account_none")}</option>`) +
       (p.accounts || []).map((r) => `<option value="${esc(r.account)}"${r.account === pick ? " selected" : ""}>${name(r)}</option>`).join("");
   };
   const refresh = async () => {
