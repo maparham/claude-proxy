@@ -8,8 +8,16 @@
 <script type="application/json" id="cfg">/*CFG*/</script>
 </head>
 <body>
-<!-- Placeholder (Task 9 writes the real panel). -->
-<main id="panel"><p id="greeting"></p></main>
+<main id="panel">
+  <header id="head"><span id="title"></span><button id="close" type="button" aria-label="Close">&times;</button></header>
+  <div id="log" role="log" aria-live="polite"></div>
+  <div id="challenge" hidden><p id="challenge-note"></p><div id="ts"></div></div>
+  <form id="form" autocomplete="off">
+    <textarea id="input" rows="1" maxlength="1000" required></textarea>
+    <button id="send" type="submit"></button>
+  </form>
+  <footer id="foot"><span id="powered"></span> <a href="https://rahkar.pro" target="_blank" rel="noopener noreferrer">rahkar.pro</a></footer>
+</main>
 <script src="/w/static/panel.js"></script>
 </body>
 </html>
