@@ -424,6 +424,7 @@ SCHEMA = [
         pages_failed INTEGER NOT NULL DEFAULT 0,
         reason TEXT
     )""",
+    "CREATE INDEX IF NOT EXISTS idx_chatbot_crawls_bot ON chatbot_crawls(bot_id)",
     """CREATE TABLE IF NOT EXISTS chatbot_pages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         crawl_id INTEGER NOT NULL REFERENCES chatbot_crawls(id) ON DELETE CASCADE,

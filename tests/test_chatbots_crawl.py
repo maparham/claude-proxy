@@ -1,0 +1,221 @@
+import json
+import time
+
+import pytest
+
+from claude_proxy import db as dbm
+from claude_proxy.chatbots import CONTENT_CAP_TOKENS, crawl, store
+from claude_proxy.chatbots.fetch import FetchError
+
+ORIGIN = "https://example.com"
+TOKEN = "tok123"
+META = f'<html><head><meta name="rahkar-chatbot" content="{TOKEN}"></head><body>hi</body></html>'
+
+
+class Pool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def run(self, fn, *a, **kw):
+        return fn(self.conn, *a, **kw)
+
+
+class Site:
+    """A fake fetcher: url -> body bytes (or FetchError reason string)."""
+    def __init__(self, files):
+        self.files = files
+        self.calls = []
+
+    async def __call__(self, url, allowed, **kw):
+        self.calls.append(url)
+        v = self.files.get(url)
+        if v is None:
+            raise FetchError("status", "404")
+        if isinstance(v, Exception):
+            raise v
+        return url, "text/html", v if isinstance(v, bytes) else v.encode()
+
+
+def urlset(urls):
+    return "<?xml version='1.0'?><urlset xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'>" + \
+        "".join(f"<url><loc>{u}</loc></url>" for u in urls) + "</urlset>"
+
+
+def page(text, lang="en"):
+    return f"<html lang='{lang}'><head><title>T</title></head><body><main>{text}</main></body></html>"
+
+
+def mkbot(conn, origins=(ORIGIN,), active=None, enabled=1):
+    uid, _ = dbm.create_user(conn, "u")
+    now = int(time.time())
+    return conn.execute(
+        "INSERT INTO chatbots(user_id, public_id, name, site_url, origins_json, owner_token, enabled, active_crawl_id, "
+        "verified_json, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (uid, "pub", "b", ORIGIN, json.dumps(list(origins)), TOKEN, enabled, active, json.dumps(list(origins)), now, now)).lastrowid
+
+
+def good_crawl(conn, bot):
+    cid = conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?,1,'ok')", (bot,)).lastrowid
+    conn.execute("UPDATE chatbots SET active_crawl_id=? WHERE id=?", (cid, bot))
+    return cid
+
+
+def site(pages, **extra):
+    files = {ORIGIN + "/": META, ORIGIN + "/sitemap.xml": urlset(list(pages))}
+    files.update(pages)
+    files.update(extra)
+    return Site(files)
+
+
+def test_extract_main_only():
+    html = ("<html lang='fa'><head><title> My  Title </title><link rel='canonical' href='/c'></head><body>"
+            "<nav>MENU</nav><header>HEAD</header><main><h1>Hello</h1><p>World  here</p><script>x()</script></main>"
+            "<footer>FOOT</footer></body></html>")
+    r = crawl.extract(html, "https://example.com/a")
+    assert r == {"title": "My Title", "lang": "fa", "canonical": "https://example.com/c", "text": "Hello World here"}
+
+
+def test_extract_body_fallback_and_drops():
+    r = crawl.extract("<body><nav>N</nav><p>A</p><form>F</form><svg>S</svg><noscript>Z</noscript><p>B</p></body>", "https://e.com/")
+    assert r["text"] == "A B" and r["lang"] == "" and r["canonical"] == ""
+
+
+def test_estimate_tokens():
+    assert crawl.estimate_tokens("a" * 7) == 2
+    assert crawl.estimate_tokens("a" * 8) == 3
+
+
+async def test_verify_meta_and_well_known():
+    f = Site({ORIGIN + "/": META})
+    assert await crawl.verify_origin(ORIGIN, TOKEN, fetcher=f)
+    assert not await crawl.verify_origin(ORIGIN, "other", fetcher=f)
+    f = Site({ORIGIN + "/": "<html></html>", ORIGIN + "/.well-known/rahkar-chatbot.txt": f"  {TOKEN}\n"})
+    assert await crawl.verify_origin(ORIGIN, TOKEN, fetcher=f)
+    assert not await crawl.verify_origin(ORIGIN, "", fetcher=f)
+    assert not await crawl.verify_origin(ORIGIN, TOKEN, fetcher=Site({}))
+
+
+async def test_unverified_turns_off(db):
+    _, conn = db
+    bot = mkbot(conn, origins=(ORIGIN, "https://other.com"))
+    f = site({})   # other.com has nothing
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "unverified" and "https://other.com" in r["reason"]
+    b = store.get(conn, bot)
+    assert b["enabled"] == 0 and b["verified"] == [ORIGIN] and b["active_crawl_id"] is None
+
+
+async def test_sitemap_index_followed(db):
+    _, conn = db
+    bot = mkbot(conn)
+    urls = [f"{ORIGIN}/p{i}" for i in range(38)]
+    idx = f"<sitemapindex xmlns='x'><sitemap><loc>{ORIGIN}/sitemap-0.xml</loc></sitemap></sitemapindex>"
+    files = {ORIGIN + "/": META, ORIGIN + "/robots.txt": "User-agent: *\n", ORIGIN + "/sitemap-index.xml": idx,
+             ORIGIN + "/sitemap-0.xml": urlset(urls)}
+    files.update({u: page("text " + u) for u in urls})
+    r = await crawl.run(Pool(conn), bot, fetcher=Site(files), now=1000)
+    assert r["status"] == "ok" and r["pages_ok"] == 38 and r["pages_failed"] == 0
+    assert store.get(conn, bot)["active_crawl_id"] == r["id"]
+    assert len(crawl.active_pages(conn, store.get(conn, bot))) == 38
+
+
+async def test_robots_sitemap_line(db):
+    _, conn = db
+    bot = mkbot(conn)
+    files = {ORIGIN + "/": META, ORIGIN + "/robots.txt": f"Sitemap: {ORIGIN}/map.xml\n",
+             ORIGIN + "/map.xml": urlset([ORIGIN + "/a"]), ORIGIN + "/a": page("x")}
+    r = await crawl.run(Pool(conn), bot, fetcher=Site(files))
+    assert r["status"] == "ok" and r["pages_ok"] == 1
+
+
+async def test_no_sitemap_fails(db):
+    _, conn = db
+    bot = mkbot(conn)
+    r = await crawl.run(Pool(conn), bot, fetcher=Site({ORIGIN + "/": META}))
+    assert r["status"] == "failed" and r["reason"] == "no sitemap found"
+
+
+async def test_xml_doctype_refused(db):
+    _, conn = db
+    bot = mkbot(conn)
+    evil = '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]>' + urlset([ORIGIN + "/a"])
+    f = Site({ORIGIN + "/": META, ORIGIN + "/sitemap.xml": evil, ORIGIN + "/a": page("x")})
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "failed"
+    assert ORIGIN + "/a" not in f.calls
+
+
+async def test_off_origin_urls_skipped(db):
+    _, conn = db
+    bot = mkbot(conn)
+    f = site({ORIGIN + "/a": page("x")}, **{ORIGIN + "/sitemap.xml": urlset([ORIGIN + "/a", "https://evil.com/b", "http://example.com/c", ORIGIN + "/a#frag"])})
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "ok" and r["pages_ok"] == 1
+    assert not any("evil.com/b" in c or "http://example.com/c" in c for c in f.calls)
+
+
+async def test_over_cap_keeps_last_good(db):
+    _, conn = db
+    bot = mkbot(conn)
+    old = good_crawl(conn, bot)
+    urls = [f"{ORIGIN}/p{i}" for i in range(5)]
+    f = site({u: page("w" * 59_000) for u in urls})
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "over_cap"
+    assert store.get(conn, bot)["active_crawl_id"] == old
+
+
+async def test_first_crawl_over_cap_stays_off(db):
+    _, conn = db
+    bot = mkbot(conn, enabled=0)
+    urls = [f"{ORIGIN}/p{i}" for i in range(5)]
+    r = await crawl.run(Pool(conn), bot, fetcher=site({u: page("w" * 59_000) for u in urls}))
+    b = store.get(conn, bot)
+    assert r["status"] == "over_cap" and b["active_crawl_id"] is None and b["enabled"] == 0
+
+
+async def test_too_many_failed_keeps_last_good(db):
+    _, conn = db
+    bot = mkbot(conn)
+    old = good_crawl(conn, bot)
+    urls = [f"{ORIGIN}/p{i}" for i in range(10)]
+    files = {u: page("x") for u in urls[:7]}   # 3 of 10 missing
+    r = await crawl.run(Pool(conn), bot, fetcher=site(files, **{ORIGIN + "/sitemap.xml": urlset(urls)}))
+    assert r["status"] == "too_many_failed" and r["pages_failed"] == 3
+    assert store.get(conn, bot)["active_crawl_id"] == old
+    errs = conn.execute("SELECT error FROM chatbot_pages WHERE crawl_id=? AND error IS NOT NULL", (r["id"],)).fetchall()
+    assert [e[0] for e in errs] == ["status"] * 3
+
+
+async def test_some_failures_tolerated(db):
+    _, conn = db
+    bot = mkbot(conn)
+    urls = [f"{ORIGIN}/p{i}" for i in range(10)]
+    files = {u: page("x") for u in urls[:8]}   # 20% failed
+    r = await crawl.run(Pool(conn), bot, fetcher=site(files, **{ORIGIN + "/sitemap.xml": urlset(urls)}))
+    assert r["status"] == "ok" and r["pages_failed"] == 2
+    assert len(crawl.active_pages(conn, store.get(conn, bot))) == 8
+
+
+async def test_crawl_caps_urls_and_bytes(db):
+    _, conn = db
+    bot = mkbot(conn)
+    urls = [f"{ORIGIN}/p{i}" for i in range(10_000)]
+    f = site({}, **{ORIGIN + "/sitemap.xml": urlset(urls)})
+    for u in urls[:200]:
+        f.files[u] = page("x")
+    f.files[urls[0]] = "<html><body>" + "a " * 1_000_000 + "</body></html>"
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "ok" and r["pages_ok"] == 200
+    assert sum(1 for c in f.calls if c.startswith(ORIGIN + "/p")) == 200
+    assert conn.execute("SELECT MAX(LENGTH(text)) FROM chatbot_pages").fetchone()[0] <= 60_000
+
+
+def test_active_pages_sorted(db):
+    _, conn = db
+    bot = mkbot(conn)
+    cid = good_crawl(conn, bot)
+    for u, err in (("https://example.com/b", None), ("https://example.com/a", None), ("https://example.com/c", "status")):
+        conn.execute("INSERT INTO chatbot_pages(crawl_id, url, text, error) VALUES(?,?,?,?)", (cid, u, "t", err))
+    assert [p["url"] for p in crawl.active_pages(conn, store.get(conn, bot))] == ["https://example.com/a", "https://example.com/b"]
+    assert crawl.active_pages(conn, {"active_crawl_id": None}) == []
