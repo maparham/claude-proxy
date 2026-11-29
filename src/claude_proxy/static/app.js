@@ -1856,10 +1856,10 @@ async function ticketAction(act, tk, list) {
 }
 // Why a pass misses a subscription, in a few words for the grant dialog's picker; the full reason is its hover title
 // and, for the one picked, the preview's red line. A reason not recognised stays whole.
-const MISFIT_SHORT = [[/^5-hour shares would reach ([\d.]+)%/, "tk.why_5h_sold"], [/^The current 5-hour window has/, "tk.why_5h_now"],
+const MISFIT_SHORT = [[/^5-hour shares would reach/, "tk.why_5h_sold"], [/^The current 5-hour window has/, "tk.why_5h_now"],
   [/^(This week has|The week of .* would hold)/, "tk.why_week"], [/^The subscription ends/, "tk.why_sub_end"], [/^No fresh usage report/, "tk.why_no_report"]];
 function misfitShort(reason) {
-  for (const [re, k] of MISFIT_SHORT) { const m = re.exec(reason); if (m) return t(k, { v: m[1] ? fmtShare(+m[1]) : "" }); }
+  for (const [re, k] of MISFIT_SHORT) if (re.test(reason)) return t(k);
   return errMsg(reason);
 }
 // `pre`, from an order: {order_id, user, tier, length, currency}. The user is fixed to the order's account, and the
