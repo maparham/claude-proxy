@@ -134,10 +134,10 @@ def test_update_and_origin_change_drops_verification(db, cfg):
     uid = _user(conn)
     bot = store.create(conn, cfg, uid, _F)
     conn.execute("UPDATE chatbots SET verified_json=? WHERE id=?", ('["https://shop.example.com"]', bot["id"]))
-    out = store.update(conn, bot["id"], uid, {"greeting": "Hi", "origins": ["https://other.example.com"]}, cfg=cfg)
+    out = store.update(conn, cfg, bot["id"], uid, {"greeting": "Hi", "origins": ["https://other.example.com"]})
     assert out["greeting"] == "Hi" and out["verified"] == [] and out["name"] == "Shop bot"
     with pytest.raises(ChatbotError):
-        store.update(conn, bot["id"], uid + 1, {"greeting": "x"})
+        store.update(conn, cfg, bot["id"], uid + 1, {"greeting": "x"})
 
 
 def test_delete_revokes_key(db, cfg):
@@ -160,6 +160,28 @@ def test_principal_none_for_revoked_key_or_disabled_user(db, cfg):
     assert store.principal(conn, bot) is None
     conn.execute("UPDATE users SET enabled=1 WHERE id=?", (uid,))
     assert store.principal(conn, bot)["id"] == uid
+    conn.execute("UPDATE pass_keys SET revoked_at=1 WHERE id=?", (bot["pass_key_id"],))
+    assert store.principal(conn, bot) is None
+
+
+def test_update_refuses_route_model(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, _F)
+    cfg.routes[0].models.append("claude-routed*")
+    with pytest.raises(ChatbotError):
+        store.update(conn, cfg, bot["id"], uid, {"model": "claude-routed-1"})
+    assert store.get(conn, bot["id"])["model"] == ""
+
+
+def test_origin_drops_default_port_and_refuses_ip(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, {**_F, "origins": ["https://A.example.com:443"]})
+    assert bot["origins"] == ["https://a.example.com"]
+    for bad in ("https://127.0.0.1", "https://[::1]:8443"):
+        with pytest.raises(ChatbotError):
+            store.create(conn, cfg, uid, {**_F, "origins": [bad]})
 
 
 def test_enable_needs_verified_and_crawl(db, cfg):

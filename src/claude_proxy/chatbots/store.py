@@ -2,6 +2,7 @@
 with `chatbot_id`), whose raw value is never kept: the gateway builds the bot's principal from the row (`principal`)."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import secrets
@@ -27,7 +28,14 @@ def _origin(url: str, what: str, *, bare: bool) -> str:
         raise ChatbotError(f"{what} must be an https address with a host.")
     if bare and (p.path or p.query or p.fragment):
         raise ChatbotError(f"{what} must be just https://host, without a path.")
-    return f"https://{p.hostname.lower()}" + (f":{port}" if port else "")
+    host = p.hostname.lower()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ChatbotError(f"{what} must be a domain name, not an IP address.")
+    return f"https://{host}" + (f":{port}" if port and port != 443 else "")   # browsers send Origin without :443
 
 
 def _clean(cfg, f: dict, base: dict | None) -> dict:
@@ -70,7 +78,7 @@ def _clean(cfg, f: dict, base: dict | None) -> dict:
         out["color"] = v
     if "model" in f or base is None:
         v = str(f.get("model") or "").strip()
-        if v and (not _MODEL.match(v) or (cfg is not None and cfg.route_for(v) is not None)):
+        if v and (not _MODEL.match(v) or cfg.route_for(v) is not None):
             raise ChatbotError("The model must be a Claude model (claude-...), not a route.")
         out["model"] = v
     if "cap_pct" in f or base is None:
@@ -149,8 +157,7 @@ def create(conn, cfg, user_id: int, fields: dict, actor: int | None = None) -> d
     return get(conn, bot_id)
 
 
-def update(conn, bot_id: int, user_id: int, fields: dict, actor: int | None = None, cfg=None) -> dict:
-    """`cfg` (to refuse a route as the model) is needed whenever `fields` carries a model."""
+def update(conn, cfg, bot_id: int, user_id: int, fields: dict, actor: int | None = None) -> dict:
     bot = _owned(conn, bot_id, user_id)
     v = _clean(cfg, {k: x for k, x in fields.items() if k in _FIELDS}, bot)
     if not v:
