@@ -66,3 +66,138 @@ def test_config_chatbots_parsed(tmp_path):
     with pytest.raises(ConfigError):
         _load(tmp_path, '[chatbots]\nport = "x"\n')
     assert _load(tmp_path, '[chatbots]\npublic_url = "http://x"\n').chatbots.enabled is False
+
+
+# ---- the bot store (Task 2) ----
+from claude_proxy import passkeys  # noqa: E402
+from claude_proxy.chatbots import ChatbotError, MAX_BOTS, store  # noqa: E402
+
+_F = {"name": "Shop bot", "site_url": "https://shop.example.com/"}
+
+
+def _user(conn, name="owner", role="user"):
+    uid, _ = dbm.create_user(conn, name, role=role)
+    return uid
+
+
+def test_create_makes_hidden_pass_key(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, _F)
+    assert bot["public_id"].startswith("cb_") and len(bot["owner_token"]) == 32 and bot["enabled"] == 0
+    assert bot["origins"] == ["https://shop.example.com", "https://www.shop.example.com"] and bot["verified"] == []
+    k = conn.execute("SELECT * FROM pass_keys WHERE chatbot_id=?", (bot["id"],)).fetchone()
+    assert k["id"] == bot["pass_key_id"] and k["label"] == "Chatbot: Shop bot" and k["user_id"] == uid
+    assert passkeys.keys(conn, uid) == []
+    for i in range(passkeys.MAX_KEYS):
+        passkeys.create_key(conn, uid, f"k{i}")   # the hidden key does not count toward the limit
+    assert conn.execute("SELECT 1 FROM audit_log WHERE action='chatbot_add'").fetchone()
+    assert passkeys.revoke_key(conn, uid, k["id"], uid) is False
+
+
+def test_max_three_bots(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    for i in range(MAX_BOTS):
+        store.create(conn, cfg, uid, {**_F, "name": f"b{i}"})
+    with pytest.raises(ChatbotError):
+        store.create(conn, cfg, uid, _F)
+    assert len(store.for_user(conn, uid)) == MAX_BOTS
+
+
+@pytest.mark.parametrize("bad", [
+    {"site_url": "http://shop.example.com"}, {"color": "red"}, {"cap_pct": 4}, {"cap_pct": 101}, {"daily_cap": 0},
+    {"daily_cap": 10001}, {"origins": ["https://shop.example.com/path"]}, {"origins": ["https://a.example.com"] * 5 + ["https://b.example.com"]},
+    {"name": ""}, {"name": "x" * 65}, {"instructions": "x" * 2001}, {"greeting": "x" * 301}, {"model": "gpt-4"},
+    {"model": "sonnet"}, {"tz": "Mars/Base"}, {"site_url": "https:///x"},
+])
+def test_validation(db, cfg, bad):
+    _, conn = db
+    with pytest.raises(ChatbotError):
+        store.create(conn, cfg, _user(conn), {**_F, **bad})
+    assert conn.execute("SELECT COUNT(*) FROM pass_keys WHERE chatbot_id IS NOT NULL").fetchone()[0] == 0
+
+
+def test_validation_accepts_good_values_and_refuses_route_model(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    ok = store.create(conn, cfg, uid, {**_F, "color": "#a1B2c3", "cap_pct": 5, "daily_cap": 10000, "tz": "Asia/Tehran",
+                                       "model": "claude-haiku-5-5", "origins": ["https://a.example.com:8443"]})
+    assert ok["origins"] == ["https://a.example.com:8443"] and ok["tz"] == "Asia/Tehran"
+    cfg.routes[0].models.append("claude-routed*")
+    with pytest.raises(ChatbotError):
+        store.create(conn, cfg, uid, {**_F, "model": "claude-routed"})
+
+
+def test_update_and_origin_change_drops_verification(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, _F)
+    conn.execute("UPDATE chatbots SET verified_json=? WHERE id=?", ('["https://shop.example.com"]', bot["id"]))
+    out = store.update(conn, bot["id"], uid, {"greeting": "Hi", "origins": ["https://other.example.com"]}, cfg=cfg)
+    assert out["greeting"] == "Hi" and out["verified"] == [] and out["name"] == "Shop bot"
+    with pytest.raises(ChatbotError):
+        store.update(conn, bot["id"], uid + 1, {"greeting": "x"})
+
+
+def test_delete_revokes_key(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, _F)
+    assert store.principal(conn, bot) is not None
+    assert store.delete(conn, bot["id"], uid) is True
+    assert store.get(conn, bot["id"]) is None
+    assert conn.execute("SELECT revoked_at FROM pass_keys WHERE id=?", (bot["pass_key_id"],)).fetchone()[0] is not None
+    assert store.principal(conn, bot) is None
+    assert store.delete(conn, bot["id"], uid) is False
+
+
+def test_principal_none_for_revoked_key_or_disabled_user(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, _F)
+    conn.execute("UPDATE users SET enabled=0 WHERE id=?", (uid,))
+    assert store.principal(conn, bot) is None
+    conn.execute("UPDATE users SET enabled=1 WHERE id=?", (uid,))
+    assert store.principal(conn, bot)["id"] == uid
+
+
+def test_enable_needs_verified_and_crawl(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, {**_F, "origins": ["https://shop.example.com"]})
+    with pytest.raises(ChatbotError, match="shop.example.com"):
+        store.set_enabled(conn, bot["id"], uid, True)
+    conn.execute("UPDATE chatbots SET verified_json=? WHERE id=?", ('["https://shop.example.com"]', bot["id"]))
+    with pytest.raises(ChatbotError, match="crawl"):
+        store.set_enabled(conn, bot["id"], uid, True)
+    crawl = conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?,?,'ok')", (bot["id"], 1)).lastrowid
+    conn.execute("UPDATE chatbots SET active_crawl_id=? WHERE id=?", (crawl, bot["id"]))
+    assert store.set_enabled(conn, bot["id"], uid, True)["enabled"] == 1
+    conn.execute("UPDATE chatbots SET verified_json='[]' WHERE id=?", (bot["id"],))
+    assert store.set_enabled(conn, bot["id"], uid, False)["enabled"] == 0   # off always works
+
+
+def test_principal_is_pass_scope(db, cfg):
+    _, conn = db
+    uid = _user(conn, "boss", role="admin")
+    bot = store.create(conn, cfg, uid, _F)
+    p = store.principal(conn, bot)
+    assert (p["key_scope"], p["role"], p["chatbot_id"], p["pass_key_id"], p["id"]) == ("pass", "user", bot["id"], bot["pass_key_id"], uid)
+
+
+def test_conversations(db, cfg):
+    _, conn = db
+    uid = _user(conn)
+    bot = store.create(conn, cfg, uid, _F)
+    cid = store.start_conversation(conn, bot["id"], "https://shop.example.com/a", "iph", 1000)
+    assert len(cid) == 32 and int(cid, 16) >= 0
+    for i in range(5):
+        store.add_message(conn, cid, "user" if i % 2 == 0 else "assistant", f"m{i}", 1000 + i, "iph", cut=(i == 4))
+    assert [m["text"] for m in store.history(conn, cid, 3)] == ["m2", "m3", "m4"]
+    t = store.transcript(conn, cid)
+    assert [m["text"] for m in t] == [f"m{i}" for i in range(5)] and t[4]["cut"] and not t[0]["cut"]
+    assert store.transcripts(conn, bot["id"], 500)[0]["messages"] == 5
+    assert store.transcripts(conn, bot["id"], 5000) == []
+    store.note_refusal(conn, bot["id"], "over cap", 1234)
+    assert store.get(conn, bot["id"])["last_refusal"] == "over cap"

@@ -28,7 +28,7 @@ def create_key(conn, user_id: int, label: str, actor: int | None = None) -> tupl
     label = (label or "").strip()
     if not label or len(label) > 64:
         raise PassKeyError("Name the key in 1-64 characters, such as the app it is for.")
-    n = conn.execute("SELECT COUNT(*) FROM pass_keys WHERE user_id=? AND revoked_at IS NULL", (user_id,)).fetchone()[0]
+    n = conn.execute("SELECT COUNT(*) FROM pass_keys WHERE user_id=? AND revoked_at IS NULL AND chatbot_id IS NULL", (user_id,)).fetchone()[0]
     if n >= MAX_KEYS:
         raise PassKeyError(f"You have {MAX_KEYS} app keys already; revoke one first.")
     raw, h, prefix = db.generate_virtual_key(db.PASS_KEY_PREFIX)
@@ -39,7 +39,7 @@ def create_key(conn, user_id: int, label: str, actor: int | None = None) -> tupl
 
 
 def keys(conn, user_id: int) -> list[dict]:
-    rows = conn.execute("SELECT id, key_prefix, label, created_at, last_used_at FROM pass_keys WHERE user_id=? AND revoked_at IS NULL "
+    rows = conn.execute("SELECT id, key_prefix, label, created_at, last_used_at FROM pass_keys WHERE user_id=? AND revoked_at IS NULL AND chatbot_id IS NULL "
                         "ORDER BY created_at DESC, id DESC", (user_id,))
     return [dict(r) for r in rows]
 
@@ -51,7 +51,7 @@ def key_owner(conn, key_id: int) -> int | None:
 
 
 def revoke_key(conn, user_id: int, key_id: int, actor: int | None) -> bool:
-    n = conn.execute("UPDATE pass_keys SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL",
+    n = conn.execute("UPDATE pass_keys SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at IS NULL AND chatbot_id IS NULL",
                      (int(time.time()), key_id, user_id)).rowcount
     if n:
         db.audit(conn, actor, "pass_key_revoke", db._user_name(conn, user_id), {"key_id": key_id})
