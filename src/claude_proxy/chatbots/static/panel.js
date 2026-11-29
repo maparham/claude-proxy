@@ -23,7 +23,7 @@
     },
   };
 
-  const TRAIL = /[.,;:!?)\]'"]$/;
+  const TRAIL = /[.,;:!?)\]'"«»،؛؟…]$/;
   const TOKEN = /\[([^\]\n]*)\]\(([^)\s]*)\)|https?:\/\/[^\s<>"]+/g;
 
   // The allowed URL a candidate is, or null. The prompt HTML-escapes page URLs, so "&amp;" counts as "&".
@@ -98,7 +98,7 @@
 
   document.documentElement.lang = lang;
   if (lang === "fa") document.body.dir = "rtl";
-  if (cfg.color && /^#[0-9a-fA-F]{3,8}$/.test(cfg.color)) document.documentElement.style.setProperty("--accent", cfg.color);
+  if (cfg.color && /^#[0-9a-fA-F]{6}$/.test(cfg.color)) document.documentElement.style.setProperty("--accent", cfg.color);
   $("title").textContent = cfg.name || "";
   $("close").setAttribute("aria-label", T.close);
   $("powered").textContent = T.powered;
@@ -126,6 +126,7 @@
   if (cfg.off) closedWith(T.unavailable);
 
   let tsScript = null;
+  let widgetId = null;
   function loadTurnstile() {
     if (window.turnstile) return Promise.resolve();
     if (!tsScript) {
@@ -148,7 +149,8 @@
       host.replaceChildren();
       box.hidden = false;
       const done = () => { box.hidden = true; };
-      window.turnstile.render(host, {
+      if (widgetId !== null) { try { window.turnstile.remove(widgetId); } catch (e) { /* gone already */ } widgetId = null; }
+      widgetId = window.turnstile.render(host, {
         sitekey: cfg.site_key, action: "chatbot", language: lang,
         callback: (t) => { done(); resolve(t); },
         "error-callback": () => { done(); reject(new Error("challenge")); },
@@ -211,14 +213,15 @@
     }
     if (!resp.ok) throw new Error("chat");
     const el = addMsg("bot", "");
-    let text = "";
+    let text = "", ended = false;
     for await (const [name, d] of events(resp)) {
       if (name === "delta") { text += d.t || ""; showBot(el, text); }
-      else if (name === "done") { if (d.cut) showBot(el, text + (text ? " " : "") + T.cut); }
-      else if (name === "unavailable") { el.remove(); closedWith(T.unavailable); }
-      else if (name === "busy") { el.remove(); addMsg("note", T.busy); }
-      else if (name === "limit") { el.remove(); addMsg("note", T.limit); }
+      else if (name === "done") { ended = true; if (d.cut) showBot(el, text + (text ? " " : "") + T.cut); }
+      else if (name === "unavailable") { ended = true; el.remove(); addMsg("note", T.unavailable); }
+      else if (name === "busy") { ended = true; el.remove(); addMsg("note", T.busy); }
+      else if (name === "limit") { ended = true; el.remove(); addMsg("note", T.limit); }
     }
+    if (!ended) showBot(el, text + (text ? " " : "") + T.cut);
   }
 
   form.addEventListener("submit", async (e) => {

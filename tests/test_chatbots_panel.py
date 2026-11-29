@@ -44,6 +44,9 @@ def test_links_only_crawled_urls(tmp_path):
     assert [(x["a"], x["target"], x["rel"]) for x in links(n)] == [(A, "_blank", "noopener noreferrer")]
     n = run(tmp_path, f"see {A}.", [A])   # sentence punctuation is not part of the URL
     assert links(n)[0]["a"] == A and joined(n) == f"see {A}."
+    for tail in ("»", "،", "؟", "؛"):
+        n = run(tmp_path, f"ببینید {A}{tail}", [A])
+        assert [x["a"] for x in links(n)] == [A] and joined(n) == f"ببینید {A}{tail}"
     n = run(tmp_path, f"[the post]({A})", [A])
     assert [(x["a"], x["label"]) for x in links(n)] == [(A, "the post")]
     for bad in ("[click](javascript:alert(1))", "<img src=x onerror=alert(1)>", "https://shithole.at.evil.com/",

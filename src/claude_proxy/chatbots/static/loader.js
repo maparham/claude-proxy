@@ -49,7 +49,7 @@
     s.colorScheme = "light";
     if (small) {
       s.top = "0"; s.left = "0"; s.right = "auto"; s.bottom = "auto";
-      s.width = "100%"; s.height = "100%"; s.borderRadius = "0";
+      s.width = "100%"; s.height = "100%"; s.maxHeight = "none"; s.borderRadius = "0"; s.boxShadow = "none";
     } else {
       s.top = "auto"; s.bottom = "16px"; s.width = "400px"; s.height = "600px";
       s.maxHeight = "calc(100% - 32px)"; s.borderRadius = "12px"; s.boxShadow = "0 8px 30px rgba(0,0,0,.3)";
@@ -61,17 +61,17 @@
     if (!frame) {
       frame = document.createElement("iframe");
       frame.title = "Chat";
-      frame.src = BOT.panel + "?lang=" + encodeURIComponent(lang) + "&page=" + encodeURIComponent(location.href);
+      frame.src = BOT.panel + "?lang=" + encodeURIComponent(lang) + "&page=" + encodeURIComponent(location.origin + location.pathname + location.search);
       document.body.appendChild(frame);
     }
-    frame.hidden = false;
+    frame.style.display = "";
     layout();
-    launcher.hidden = true;
+    launcher.style.display = "none";
   }
 
   function close() {
-    if (frame) frame.hidden = true;
-    launcher.hidden = false;
+    if (frame) frame.style.display = "none";
+    launcher.style.display = "";
   }
 
   launcher.addEventListener("click", open);
@@ -79,5 +79,7 @@
   window.addEventListener("message", function (e) {
     if (frame && e.source === frame.contentWindow && e.data === "rahkar-bot-close") close();
   });
-  document.body.appendChild(launcher);
+  function mount() { document.body.appendChild(launcher); }
+  if (document.body) mount();
+  else document.addEventListener("DOMContentLoaded", mount);
 })();
