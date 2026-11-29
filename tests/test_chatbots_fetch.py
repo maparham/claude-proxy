@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 
@@ -31,7 +33,8 @@ async def test_http_refused():
 
 
 @pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.5", "169.254.169.254", "100.64.1.1", "::1", "fd00::1",
-                                "::ffff:127.0.0.1", "224.0.0.1"])
+                                "::ffff:127.0.0.1", "224.0.0.1", "64:ff9b::a9fe:a9fe", "::a9fe:a9fe",
+                                "2002:a9fe:a9fe::1"])
 async def test_private_addresses_refused(ip):
     with pytest.raises(FetchError) as e:
         await fetch("https://example.com/", ORIGINS, resolver=resolver_for({"example.com": [ip]}), transport=ok())
@@ -134,3 +137,89 @@ async def test_nondefault_port_origin():
     with pytest.raises(FetchError) as e:
         await fetch("https://example.com:8443/", ORIGINS, resolver=PUBLIC, transport=t)
     assert e.value.reason == "off_origin"
+
+
+@pytest.mark.parametrize("url", ["https://example.com/a\x7fb", "https://example.com/a\x00b"])
+async def test_invalid_url_is_fetch_error(url):
+    with pytest.raises(FetchError) as e:
+        await fetch(url, ORIGINS, resolver=PUBLIC, transport=ok())
+    assert e.value.reason == "not_https"
+
+
+async def test_invalid_location_is_fetch_error():
+    t = httpx.MockTransport(lambda req: httpx.Response(302, headers={"location": "https://example.com/a\x7fb"}))
+    with pytest.raises(FetchError) as e:
+        await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=t)
+    assert e.value.reason == "not_https"
+
+
+async def test_redirect_without_location():
+    t = httpx.MockTransport(lambda req: httpx.Response(302))
+    with pytest.raises(FetchError) as e:
+        await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=t)
+    assert e.value.reason == "status"
+
+
+async def test_connect_error_reason():
+    def h(req):
+        raise httpx.ConnectError("refused")
+    with pytest.raises(FetchError) as e:
+        await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=httpx.MockTransport(h))
+    assert e.value.reason == "connect"
+
+
+async def test_other_transport_error_is_connect():
+    def h(req):
+        raise httpx.RemoteProtocolError("bad")
+    with pytest.raises(FetchError) as e:
+        await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=httpx.MockTransport(h))
+    assert e.value.reason == "connect"
+
+
+async def test_content_length_over_cap_refused_early():
+    t = httpx.MockTransport(lambda req: httpx.Response(200, headers={"content-type": "text/html",
+                                                                     "content-length": "5000000"}))
+    with pytest.raises(FetchError) as e:
+        await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=t)
+    assert e.value.reason == "too_large"
+
+
+async def test_identity_encoding_requested():
+    seen = []
+
+    def h(req):
+        seen.append(req.headers["accept-encoding"])
+        return httpx.Response(200, content=b"x", headers={"content-type": "text/plain"})
+    await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=httpx.MockTransport(h))
+    assert seen == ["identity"]
+
+
+async def test_tries_next_address_ipv4_first():
+    seen = []
+
+    def h(req):
+        seen.append(req.url.host)
+        if req.url.host == "93.184.216.34":
+            raise httpx.ConnectError("down")
+        return httpx.Response(200, content=b"x", headers={"content-type": "text/plain"})
+    r = resolver_for({"example.com": ["2606:2800:220:1::1", "93.184.216.34", "93.184.216.35"]})
+    await fetch("https://example.com/", ORIGINS, resolver=r, transport=httpx.MockTransport(h))
+    assert seen == ["93.184.216.34", "93.184.216.35"]
+
+
+async def test_whole_fetch_bound():
+    async def h(req):
+        await asyncio.sleep(5)
+        return httpx.Response(200, content=b"x", headers={"content-type": "text/plain"})
+    with pytest.raises(FetchError) as e:
+        await fetch("https://example.com/", ORIGINS, resolver=PUBLIC, transport=httpx.MockTransport(h), timeout_s=0.1)
+    assert e.value.reason == "timeout"
+
+
+async def test_ip_literal_url():
+    with pytest.raises(FetchError) as e:
+        await fetch("https://127.0.0.1/", {"https://127.0.0.1"}, resolver=PUBLIC, transport=ok())
+    assert e.value.reason == "blocked_address"
+    with pytest.raises(FetchError) as e:
+        await fetch("https://[::1]/", {"https://::1"}, resolver=PUBLIC, transport=ok())
+    assert e.value.reason in ("blocked_address", "off_origin")
