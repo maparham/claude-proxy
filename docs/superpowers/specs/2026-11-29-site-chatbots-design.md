@@ -1,7 +1,7 @@
 # Site chatbots: a chat box for any website, on the owner's pass
 
 - **Date:** 2026-11-29
-- **Status:** awaiting approval (revised after review, 2026-11-29)
+- **Status:** approved 2026-11-29 (revised after review)
 - **Builds on:** `2026-11-18-pass-app-keys-design.md` (pass app keys), `2026-11-19-one-key-type-pass.md`,
   `2026-11-04-pass-capacity-in-points.md` (pass gating in points).
 
