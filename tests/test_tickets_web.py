@@ -904,3 +904,23 @@ var Date = { now: () => 0 };
     c["passes"][1]["held"] = False
     c["passes"][1]["used_up"] = True
     assert "data-pin" not in _app_fn(tmp_path, ["passList", "othersGrid", "passTokens", "fmtHM", "pausedChip", "limitHit"], stubs + f"var out = passList({json.dumps(c)}, [1, 2]);")
+
+
+async def test_admin_sees_a_users_passes_as_their_dashboard_does(env, monkeypatch):
+    gw, conn, cfg, ids, keys = env
+    now = int(time.time())
+    monkeypatch.setattr(tickets, "week_bounds", lambda conn, cfg, now, account: (now - DAY, now + 6 * DAY))
+    monkeypatch.setattr(capacity, "fresh", lambda att, now: True)
+    monkeypatch.setattr(capacity, "_att", lambda conn, cfg, now, account: {
+        "utilization_pct": 0.0, "stale": False, "resets_at": now + 6 * DAY, "ticket_shares": {}, "unattributed": 0.0})
+    tickets.grant(conn, cfg, ids["admin"], user(conn, ids["alice"]), "lite", "week", "EUR", now=now - 3600, terms_version="v1")
+    monkeypatch.undo()
+    async with asgi_client(create_dashboard_app(gw)) as c:
+        mine = (await c.get("/api/me/tickets", headers=bearer(keys["alice"]))).json()
+        status = (await c.get("/api/me/status", headers=bearer(keys["alice"]))).json()
+        assert (await c.get(f"/api/admin/users/{ids['alice']}/passes", headers=bearer(keys["alice"]))).status_code == 403
+    async with admin_client(gw) as c:
+        r = (await c.get(f"/api/admin/users/{ids['alice']}/passes")).json()
+        assert (await c.get("/api/admin/users/99999/passes")).status_code == 404
+    assert r["tickets"]["current"]["label"] == mine["current"]["label"] == "Lite"
+    assert [x["kind"] for x in r["limits"]] == [x["kind"] for x in status["limits"]] and r["paused"] is status["paused"]

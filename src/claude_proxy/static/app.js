@@ -172,7 +172,7 @@ let pageStale = false;
 // ---------- tooltips ----------
 
 // Trusted markup, one or two sentences each. Keys are referenced by data-tip; dynamic tips use data-tip-html.
-const TIPS = Object.fromEntries(["login_key", "requests", "weighted", "raw", "cost", "active_users", "burn_rate", "quota", "bucket:5h", "bucket:7d", "share", "unattributed", "stale", "exhaustion", "served", "share_col", "passes_col", "limits_col", "gclaude_version", "key_prefix", "act_limits", "act_grant", "act_rename", "act_upgrade", "act_rotate", "act_routes_key", "act_routes_key_remove", "act_disable", "act_enable", "act_revoke", "act_delete", "role", "scope", "kind", "unit", "value", "split:provider", "metric:weighted", "metric:raw", "metric:cost_usd", "metric:requests", "reported", "provider_sub", "provider_own", "cache_ratio", "recent_requests", "session", "sess_user", "sess_started", "sess_duration", "sess_requests", "sess_weighted", "sess_cost", "sess_models", "sess_prompts", "act_ungate", "act_ungate_paused", "act_ticket_cancel", "act_ticket_bonus", "capacity_sold", "capacity_util", "seg_used", "seg_reserved", "week_col", "seg_margin", "seg_free", "seg_headroom", "sold_out_vs_queued", "rate", "source:all", "source:cli", "source:apps", "pay_mode", "mail_server", "pr_tier", "pr_size", "pr_size_5h", "pr_recommended",
+const TIPS = Object.fromEntries(["login_key", "requests", "weighted", "raw", "cost", "active_users", "burn_rate", "quota", "bucket:5h", "bucket:7d", "share", "unattributed", "stale", "exhaustion", "served", "share_col", "passes_col", "limits_col", "gclaude_version", "key_prefix", "act_limits", "act_passes", "act_grant", "act_rename", "act_upgrade", "act_rotate", "act_routes_key", "act_routes_key_remove", "act_disable", "act_enable", "act_revoke", "act_delete", "role", "scope", "kind", "unit", "value", "split:provider", "metric:weighted", "metric:raw", "metric:cost_usd", "metric:requests", "reported", "provider_sub", "provider_own", "cache_ratio", "recent_requests", "session", "sess_user", "sess_started", "sess_duration", "sess_requests", "sess_weighted", "sess_cost", "sess_models", "sess_prompts", "act_ungate", "act_ungate_paused", "act_ticket_cancel", "act_ticket_bonus", "capacity_sold", "capacity_util", "seg_used", "seg_reserved", "week_col", "seg_margin", "seg_free", "seg_headroom", "sold_out_vs_queued", "rate", "source:all", "source:cli", "source:apps", "pay_mode", "mail_server", "pr_tier", "pr_size", "pr_size_5h", "pr_recommended",
   "act_trial", "trial_enabled", "trial_duration", "trial_valid", "trial_tier", "trial_size", "trial_size_5h", "trial_cap", "trial_follow_pct", "trial_follow_days",
   "ref_enabled", "ref_friend_pct", "ref_unit_pct", "ref_max_held", "ref_max_per_month", "ref_unit_days", "ref_approval", "ref_account_cost_usd", "ref_fee_pct",
   "acct_plan", "acct_selling", "acct_passes", "acct_users", "plan_factors", "user_account", "grant_account", "act_ticket_move"].map((k) => [k, t(`tip.${k}`)]));
@@ -1618,13 +1618,38 @@ function userRow(u) {
     ${cell("24h")}${cell("7d")}${cell("30d")}
     <td class="r">${share("5h")} / ${share("7d")}</td>
     <td class="r nowrap">${u.passes.active + u.passes.used_up + u.passes.expired ? `${fmtNum(u.passes.active)} / ${fmtNum(u.passes.used_up)} / ${fmtNum(u.passes.expired)}` : "—"}</td>${acct}
-    <td style="min-width:240px">${limitsBlock(u.limits)}</td>
+    <td class="nowrap">${limitsSummary(u.limits)}</td>
     <td class="muted nowrap">${fmtAgo(u.last_seen)}${u.last_ip ? ` · <bdi title="${esc(u.last_ip)}">${esc(shortIp(u.last_ip))}</bdi>${u.last_place && u.last_place.country ? ` ${tipLine(esc(u.last_place.country), fmtPlace(u.last_place))}` : ""}` : ""}</td>
     <td>${userActions(u)}</td></tr>`;
+}
+// The Limits column in one line: the limit nearest its cap (red when it holds requests back), "+N" for the others; every
+// limit in full behind its "?". The user's passes are in the row menu's Passes view.
+function limitsSummary(ls) {
+  if (!ls.length) return `<span class="muted">${t("lim.none")}</span>`;
+  const metered = ls.filter((l) => l.kind !== "allowed_models" && !l.skipped && l.pct != null);
+  const top = metered.length ? metered.reduce((a, b) => ((b.exceeded ? 1e9 : b.pct) > (a.exceeded ? 1e9 : a.pct) ? b : a)) : ls[0];
+  const v = top.kind === "allowed_models" || top.skipped || top.pct == null ? "—" : `${nf0.format(Math.round(Math.min(100, top.pct)))}${PCT}`;
+  const more = ls.length > 1 ? ` <span class="muted">+${nf0.format(ls.length - 1)}</span>` : "";
+  return tipH(`<span${top.exceeded ? ' class="lim-hit"' : ""}>${esc(limitLabel(top))} <span class="num">${v}</span></span>${more}`,
+    ls.map((l) => `<span class="tip-line">${esc(limitLabel(l))}: ${esc(limitValue(l))}</span>`).join(""));
+}
+// The user's passes and limits as their dashboard shows them, read-only: its buttons act on the signed-in user's own.
+async function userPassesDialog(u) {
+  const d = openDialog(`<h3>${t("users.passes_of", { name: bdi(u.name) })}</h3><div id="up-body" class="muted">${t("app.loading")}</div>
+    <p><button class="btn primary" data-close>${t("app.done")}</button></p>`);
+  try {
+    const r = await api(`/api/admin/users/${u.id}/passes`);
+    const tk = r.tickets && r.tickets.enabled !== false ? r.tickets : null;
+    d.querySelector("#up-body").outerHTML = `<div class="user-passes">${userLimitsCard({ limits: r.limits, paused: r.paused }, tk, null)}</div>`;
+    d.querySelectorAll(".user-passes #renew-btn, .user-passes [data-pin], .user-passes [data-start], .user-passes [data-refund]").forEach((b) => (b.closest(".blocked") || b).remove());
+    // The card's own heading ("Your passes") and the hint about the buttons just removed.
+    d.querySelectorAll(".user-passes .card > h3, .user-passes .ticket-head > .muted").forEach((el) => el.remove());
+  } catch (e) { const b = d.querySelector("#up-body"); if (b) b.textContent = e.message; }
 }
 // One "⋯" button per user opening a menu of every action (an auto popover: outside clicks and Escape close it).
 // 24-px stroke icons for the user menu, one per action.
 const MENU_IC = {
+  passes: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/>',
   limits: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   trial: '<path d="M20 12v10H4V12M2 7h20v5H2zM12 22V7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/>',
   grant: '<path d="M2 9a3 3 0 0 0 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 0 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2z"/><path d="M13 5v2M13 17v2M13 11v2"/>',
@@ -1647,10 +1672,11 @@ function userActions(u) {
   const paused = u.ticket && u.ticket.paused;
   const ungate = u.ticket && u.ticket.gated && (!u.ticket.live || paused) && (!u.revoked || paused)   // revoked: the only way to end a ticket before deleting
     ? item("ungate", t("users.ungate"), paused ? "act_ungate_paused" : "act_ungate") : "";
+  const passes = item("passes", t("users.passes"), "act_passes");
   const grant = S.tickets && S.tickets.enabled && !u.revoked && u.enabled ? item("grant", t("users.grant"), "act_grant") + item("trial", t("users.trial"), "act_trial") : "";
   const items = upgrade + ungate + (u.revoked ? item("delete", t("users.delete"), "act_delete", " danger")
-    : u.id === S.user.id ? item("limits", t("users.limits"), "act_limits") + grant + opencode
-    : item("limits", t("users.limits"), "act_limits") + grant + item("rename", t("users.rename"), "act_rename") +
+    : u.id === S.user.id ? item("limits", t("users.limits"), "act_limits") + passes + grant + opencode
+    : item("limits", t("users.limits"), "act_limits") + passes + grant + item("rename", t("users.rename"), "act_rename") +
       item("rotate", t("users.rotate"), "act_rotate") + opencode +
       item(u.enabled ? "disable" : "enable", u.enabled ? t("users.disable") : t("users.enable"), `act_${u.enabled ? "disable" : "enable"}`) +
       item("revoke", t("users.revoke"), "act_revoke", " danger"));
@@ -2554,6 +2580,7 @@ function addUserDialog() {
 }
 async function userAction(act, id, u) {
   if (act === "limits") return limitsDialog(u);
+  if (act === "passes") return userPassesDialog(u);
   if (act === "upgrade") return upgradeDialog(u);
   if (act === "rename") return nameDialog(u);
   if (act === "grant") return grantDialog([u]);

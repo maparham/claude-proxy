@@ -1300,6 +1300,21 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         db.audit(conn, actor["id"], "user_account_set", u["name"], {"account": account, "from": u["account"]})
         return {"ok": True, "account": account}
 
+    @app.get("/api/admin/users/{uid}/passes")
+    async def user_passes(request: Request, uid: int):
+        """A user's passes and limits as their own dashboard reads them (/api/me/status's limits, /api/me/tickets)."""
+        admin(request)
+        u = target_user(uid)
+        now = time.time()
+        picked = limits.pick(conn, cfg, u["id"], now)
+        states = limits.states(conn, cfg, u["id"], now=now, picked=picked)
+        weekly = next((s for s in states if s.kind == "share_7d" and s.tier is not None), None)
+        weeks = limits.ticket_weeks(conn, cfg, u["id"], now, weekly, picked) if weekly is not None else None
+        views = [limits.user_view(s) for s in states]
+        views = [v | {"weeks": weeks} if weeks and v["kind"] == "weekly_limit" else v for v in views]
+        return {"limits": views, "paused": not cfg.tickets.enabled and tickets.is_gated(conn, u["id"]),
+                "tickets": passcard.build(conn, cfg, u["id"], now) if cfg.tickets.enabled else {"enabled": False}}
+
     @app.post("/api/admin/users/{uid}/{action}")
     async def user_action(request: Request, uid: int, action: str):
         actor = admin(request, write=True)
