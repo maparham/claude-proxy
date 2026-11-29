@@ -531,9 +531,7 @@ const VIEWS = {
   quota: { render: renderQuota, admin: true },
   accounts: { render: renderAccounts, admin: true },
   usage: { render: renderUsage },   // its sub-tabs: history, models, activity (#usage/models)
-  sessions: { render: renderSessions },
-  errors: { render: renderErrors },
-  audit: { render: renderAudit, admin: true },
+  sessions: { render: renderLogs },   // "Logs"; its sub-tabs: requests, errors, events (#sessions/errors)
   user: { render: renderUser, admin: true, hidden: true, parent: "users" },   // #user/<id>, opened from Users & limits
 };
 const isAdmin = () => S.user && S.user.role === "admin";
@@ -575,9 +573,10 @@ function subTabs(main, view) {
   show(panes.some((p) => p.dataset.sub === S.sub[view]) ? S.sub[view] : panes[0].dataset.sub);
 }
 // All | Claude Code | Apps on the usage views, first in the view's controls row; the views' calls carry it (withSource).
-const SOURCE_VIEWS = new Set(["overview", "usage", "users", "user", "sessions", "errors"]);
+const SOURCE_VIEWS = new Set(["overview", "usage", "users", "user", "sessions"]);
 function sourceSwitch(main, view) {
   if (sourcesOn().length < 2 || !SOURCE_VIEWS.has(Object.keys(VIEWS).find((k) => VIEWS[k] === view))) return;
+  if (view === VIEWS.sessions && S.sub.sessions === "events") return;   // the audit log has no source
   const box = document.createElement("span");
   box.innerHTML = seg("usageSource", sourcesOn().map((k) => [k, t(`source.${k}`), `source:${k}`]), source());
   // No controls row and no lede (a new buyer's overview, with nothing used yet): no switch.
@@ -1537,20 +1536,25 @@ function sumPoints(points) {
   }
   return tot;
 }
-// Usage: the history chart, models & cache and the activity heatmap as sub-tabs. Unlike subTabs' panes, only the open
-// one is fetched and drawn (a chart drawn hidden has no size); picking another re-renders the view.
-const USAGE_SUBS = { history: renderUsageHistory, models: renderModels, activity: renderActivity };
-async function renderUsage(main) {
-  const k = USAGE_SUBS[S.sub.usage] ? S.sub.usage : "history";
-  S.sub.usage = k;
-  main.innerHTML = `<section class="view"><h2>${t("tab.usage")}</h2><div class="subview"><nav class="subnav" role="tablist" aria-orientation="vertical">${Object.keys(USAGE_SUBS).map((s) =>
-    `<button type="button" role="tab" data-usub="${s}" aria-selected="${s === k}">${esc(t(`usage.sub_${s}`))}</button>`).join("")}</nav><div class="subpanes"></div></div></section>`;
+// A tab whose sub-tabs are views of their own (Usage, Logs): unlike subTabs' panes, only the open one is fetched and
+// drawn (a chart drawn hidden has no size); picking another re-renders the tab. `subs` is [[key, renderer]] with the
+// label at `${view}.sub_${key}`; the sub-view's own heading gives way to the tab's.
+async function subViews(main, view, subs) {
+  const k = subs.some(([s]) => s === S.sub[view]) ? S.sub[view] : subs[0][0];
+  S.sub[view] = k;
+  main.innerHTML = `<section class="view"><h2>${t(`tab.${view}`)}</h2><div class="subview"><nav class="subnav" role="tablist" aria-orientation="vertical">${subs.map(([s]) =>
+    `<button type="button" role="tab" data-vsub="${s}" aria-selected="${s === k}">${esc(t(`${view}.sub_${s}`))}</button>`).join("")}</nav><div class="subpanes"></div></div></section>`;
   main.querySelector(".subnav").onclick = (e) => {
-    const b = e.target.closest("[data-usub]"); if (!b || b.dataset.usub === S.sub.usage) return;
-    S.sub.usage = b.dataset.usub; history.replaceState(null, "", `#usage/${b.dataset.usub}`); render();
+    const b = e.target.closest("[data-vsub]"); if (!b || b.dataset.vsub === S.sub[view]) return;
+    S.sub[view] = b.dataset.vsub; history.replaceState(null, "", `#${view}/${b.dataset.vsub}`); render();
   };
-  await USAGE_SUBS[k](main.querySelector(".subpanes"));
+  const pane = main.querySelector(".subpanes");
+  await subs.find(([s]) => s === k)[1](pane);
+  pane.querySelector("section.view > h2:first-child")?.remove();
 }
+function renderUsage(main) { return subViews(main, "usage", [["history", renderUsageHistory], ["models", renderModels], ["activity", renderActivity]]); }
+// Logs: the requests, the errors and (an admin's) the audit log's events.
+function renderLogs(main) { return subViews(main, "sessions", [["requests", renderSessions], ["errors", renderErrors], ...(isAdmin() ? [["events", renderAudit]] : [])]); }
 async function renderUsageHistory(main) {
   const p = S.prefs;
   const splits = isAdmin() ? [["user", t("usage.by_user")], ["model", t("usage.by_model")], ["provider", t("usage.by_provider"), "split:provider"]] : [["model", t("usage.by_model")], ["provider", t("usage.by_provider"), "split:provider"]];
@@ -3599,8 +3603,9 @@ function route() {
   if (pm) { S.tab = "overview"; S.paymentId = +pm[1]; history.replaceState(null, "", "#overview"); return true; }
   const pl = /^paylink\/([A-Za-z0-9_-]{1,64})$/.exec(h);
   if (pl) { S.tab = "overview"; S.payLink = pl[1]; forgetPayLink(); history.replaceState(null, "", "#overview"); return true; }
-  // #models and #activity were tabs of their own before they became Usage's sub-tabs.
-  if (h === "models" || h === "activity") { S.tab = "usage"; S.sub.usage = h; history.replaceState(null, "", `#usage/${h}`); return true; }
+  // #models, #activity, #errors and #audit were tabs of their own before they became Usage's and Logs' sub-tabs.
+  const old = { models: ["usage", "models"], activity: ["usage", "activity"], errors: ["sessions", "errors"], audit: ["sessions", "events"] }[h];
+  if (old) { [S.tab, S.sub[old[0]]] = old; history.replaceState(null, "", `#${old[0]}/${old[1]}`); return true; }
   const sm = /^([a-z]+)\/([a-z]+)$/.exec(h);   // a sub-tab: #referrals/history
   if (sm && VIEWS[sm[1]] && !VIEWS[sm[1]].hidden) { S.tab = sm[1]; S.sub[sm[1]] = sm[2]; return true; }
   if (VIEWS[h] && !VIEWS[h].hidden) { S.tab = h; return true; }
