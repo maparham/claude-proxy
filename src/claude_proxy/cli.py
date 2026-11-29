@@ -306,6 +306,13 @@ async def _serve(cfg: Config):
     conn = _conn(cfg)
     gw = Gateway(cfg, conn)
     proxy = uvicorn.Server(uvicorn.Config(create_app(gw), host=cfg.listener.host, port=cfg.listener.port, log_level="info"))
+    # The site chatbots' public app (bot.rahkar.pro, design 2026-11-29): on the proxy's loop, as its replies go through
+    # app.serve and the proxy's in-flight registries; on its own port, the only one cloudflared sends that host to.
+    chat = None
+    if cfg.chatbots.enabled and cfg.chatbots.port:
+        from .chatbots.public import create_chat_app
+        chat = uvicorn.Server(uvicorn.Config(create_chat_app(gw), host=cfg.listener.host, port=cfg.chatbots.port,
+                                             log_level="info"))
     # The dashboard runs on its own thread and event loop, with its own connection and HTTP client: its pages run
     # long synchronous aggregates, and on the proxy's loop they would stall every request and stream in flight.
     dash_conn = db.get_conn(cfg.db.path)
@@ -336,18 +343,24 @@ async def _serve(cfg: Config):
 
     print(f"proxy:     http://{cfg.listener.host}:{cfg.listener.port}   (ANTHROPIC_BASE_URL)")
     print(f"dashboard: http://{cfg.listener.dashboard_host}:{cfg.listener.dashboard_port}/dashboard")
+    if chat is not None:
+        print(f"chatbots:  http://{cfg.listener.host}:{cfg.chatbots.port}/w/   ({cfg.chatbots.public_url})")
     payments.warn_if_off(cfg)
     background = [asyncio.create_task(gw.run_pollers()), asyncio.create_task(gw.status_page.run()),
                   asyncio.create_task(_maintenance(db.get_conn(cfg.db.path), cfg))]
     dash_thread = threading.Thread(target=run_dashboard, name="dashboard", daemon=True)
     dash_thread.start()
     running = asyncio.create_task(proxy.serve())
+    # Started after the proxy, so its signal handlers are the ones installed: a signal stops it, and so the rest.
+    chatting = asyncio.create_task(chat.serve()) if chat is not None else None
     try:
-        await asyncio.wait([running, dash_done], return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait([running, dash_done, *([chatting] if chatting else [])], return_when=asyncio.FIRST_COMPLETED)
     finally:
         # Signals reach the main thread only (uvicorn installs no handlers elsewhere): stop the dashboard from here.
         proxy.should_exit = dashboard.should_exit = True
-        await asyncio.gather(running, return_exceptions=True)
+        if chat is not None:
+            chat.should_exit = True
+        await asyncio.gather(running, *([chatting] if chatting else []), return_exceptions=True)
         await asyncio.to_thread(dash_thread.join, 30)
         for t in background:
             t.cancel()

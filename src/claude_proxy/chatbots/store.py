@@ -234,10 +234,11 @@ def add_message(conn, conversation_id: str, role: str, text: str, now: float, ip
 
 
 def history(conn, conversation_id: str, turns: int = 20) -> list[dict]:
-    """The last `turns` messages, oldest first, as {role, text}."""
-    rows = conn.execute("SELECT role, text FROM chatbot_messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
-                        (conversation_id, turns)).fetchall()
-    return [{"role": r["role"], "text": r["text"]} for r in reversed(rows)]
+    """The last `turns` messages with text, oldest first, as {role, text, cut}: a reply cut off before any text is
+    left out, as the model was never shown it."""
+    rows = conn.execute("SELECT role, text, cut FROM chatbot_messages WHERE conversation_id=? AND text!='' "
+                        "ORDER BY id DESC LIMIT ?", (conversation_id, turns)).fetchall()
+    return [{"role": r["role"], "text": r["text"], "cut": bool(r["cut"])} for r in reversed(rows)]
 
 
 def transcripts(conn, bot_id: int, since: float) -> list[dict]:

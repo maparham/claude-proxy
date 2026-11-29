@@ -294,6 +294,8 @@ async def read_body(request: Request, cap: int) -> bytes | None:
 
 # serve's client_ip default: the address the request came from, as handle records it.
 FROM_REQUEST = object()
+# On a chatbot's request refused by the gate: the refusal's kind (requests.rejected_by), for the chat app.
+REJECTED_BY_HEADER = "x-gateway-rejected-by"
 
 
 def _client_ip(request: Request) -> str | None:
@@ -472,6 +474,8 @@ async def serve(gw: Gateway, request: Request, path: str, user: dict, *, keep_co
         logger.info("limit reject user=%s kind=%s", user["name"], decision.kind)
         headers = usage_limit_headers(decision.retry_after, claim=LIMIT_CLAIMS.get(decision.kind)) if decision.status == 429 else (
             {"retry-after": str(decision.retry_after)} if decision.retry_after else {})
+        if is_bot:   # never leaves the gateway: the chat app tells "busy" from "unavailable" and notes the reason by it
+            headers[REJECTED_BY_HEADER] = decision.kind
         return JSONResponse(status_code=decision.status, content=decision.body, headers=headers or None)
     try:
         if route is None:

@@ -217,9 +217,12 @@ def test_conversations(db, cfg):
     for i in range(5):
         store.add_message(conn, cid, "user" if i % 2 == 0 else "assistant", f"m{i}", 1000 + i, "iph", cut=(i == 4))
     assert [m["text"] for m in store.history(conn, cid, 3)] == ["m2", "m3", "m4"]
+    assert [m["cut"] for m in store.history(conn, cid, 3)] == [False, False, True]
+    store.add_message(conn, cid, "assistant", "", 1006, None, cut=True)   # cut before any text: never shown to the model
+    assert [m["text"] for m in store.history(conn, cid, 3)] == ["m2", "m3", "m4"]
     t = store.transcript(conn, cid)
-    assert [m["text"] for m in t] == [f"m{i}" for i in range(5)] and t[4]["cut"] and not t[0]["cut"]
-    assert store.transcripts(conn, bot["id"], 500)[0]["messages"] == 5
+    assert [m["text"] for m in t] == [f"m{i}" for i in range(5)] + [""] and t[4]["cut"] and not t[0]["cut"]
+    assert store.transcripts(conn, bot["id"], 500)[0]["messages"] == 6
     assert store.transcripts(conn, bot["id"], 5000) == []
     store.note_refusal(conn, bot["id"], "over cap", 1234)
     assert store.get(conn, bot["id"])["last_refusal"] == "over cap"
