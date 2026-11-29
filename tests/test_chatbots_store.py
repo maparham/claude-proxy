@@ -1,0 +1,68 @@
+import time
+
+import pytest
+
+from claude_proxy import db as dbm
+from claude_proxy.config import Config, ConfigError
+
+DAY = 86400
+
+
+def _bot(conn, name="b", **kw):
+    uid, _ = dbm.create_user(conn, f"u-{name}")
+    now = int(time.time())
+    return conn.execute(
+        "INSERT INTO chatbots(user_id, public_id, name, site_url, created_at, updated_at, active_crawl_id) VALUES(?,?,?,?,?,?,?)",
+        (uid, f"pub-{name}", name, "https://example.com", now, now, kw.get("active"))).lastrowid
+
+
+def test_schema_has_chatbot_tables(db):
+    _, conn = db
+    for t in ("chatbots", "chatbot_crawls", "chatbot_pages", "chatbot_conversations", "chatbot_messages"):
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone()
+    assert "chatbot_id" in dbm._columns(conn, "pass_keys")
+
+
+def test_cleanup_drops_old_conversations(db):
+    _, conn = db
+    bot = _bot(conn)
+    now = int(time.time())
+    for cid, age in (("old", 31), ("new", 29)):
+        conn.execute("INSERT INTO chatbot_conversations(id, bot_id, started_at, last_at, messages) VALUES(?,?,?,?,1)",
+                     (cid, bot, now - age * DAY, now - age * DAY))
+        conn.execute("INSERT INTO chatbot_messages(conversation_id, role, text, at) VALUES(?, 'user', 'hi', ?)", (cid, now - age * DAY))
+    out = dbm.cleanup(conn, 180)
+    assert out["chatbot_conversations"] == 1
+    assert conn.execute("SELECT COUNT(*) FROM chatbot_messages").fetchone()[0] == 1
+    assert conn.execute("SELECT id FROM chatbot_conversations").fetchone()[0] == "new"
+
+
+def test_cleanup_keeps_active_and_latest_crawl(db):
+    _, conn = db
+    bot = _bot(conn)
+    ids = [conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?,?,'ok')", (bot, 1000 + i)).lastrowid
+           for i in range(3)]
+    for i in ids:
+        conn.execute("INSERT INTO chatbot_pages(crawl_id, url) VALUES(?, 'https://example.com/')", (i,))
+    conn.execute("UPDATE chatbots SET active_crawl_id=? WHERE id=?", (ids[0], bot))
+    out = dbm.cleanup(conn, 180)
+    assert out["chatbot_crawls"] == 1
+    assert [r[0] for r in conn.execute("SELECT id FROM chatbot_crawls ORDER BY id")] == [ids[0], ids[2]]
+    assert conn.execute("SELECT COUNT(*) FROM chatbot_pages WHERE crawl_id=?", (ids[1],)).fetchone()[0] == 0
+
+
+def _load(tmp_path, body):
+    p = tmp_path / "c.toml"
+    p.write_text(body)
+    return Config.load(str(p))
+
+
+def test_config_chatbots_parsed(tmp_path):
+    assert Config().chatbots.enabled is False and Config().chatbots.default_model == "claude-haiku-5-5"
+    c = _load(tmp_path, '[chatbots]\nenabled = true\npublic_url = "https://bot.example.com"\nport = 18090\n').chatbots
+    assert (c.enabled, c.public_url, c.port) == (True, "https://bot.example.com", 18090)
+    with pytest.raises(ConfigError):
+        _load(tmp_path, '[chatbots]\nenabled = true\npublic_url = "http://bot.example.com"\n')
+    with pytest.raises(ConfigError):
+        _load(tmp_path, '[chatbots]\nport = "x"\n')
+    assert _load(tmp_path, '[chatbots]\npublic_url = "http://x"\n').chatbots.enabled is False

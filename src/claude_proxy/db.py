@@ -387,6 +387,75 @@ SCHEMA = [
         revoked_at INTEGER
     )""",
     "CREATE INDEX IF NOT EXISTS idx_pass_keys_user ON pass_keys(user_id)",
+    # Site chatbots (design 2026-11-29).
+    """CREATE TABLE IF NOT EXISTS chatbots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        public_id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        site_url TEXT NOT NULL,
+        origins_json TEXT NOT NULL DEFAULT '[]',
+        instructions TEXT NOT NULL DEFAULT '',
+        greeting TEXT NOT NULL DEFAULT '',
+        color TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        cap_pct REAL NOT NULL DEFAULT 30,
+        daily_cap INTEGER NOT NULL DEFAULT 300,
+        tz TEXT NOT NULL DEFAULT 'UTC',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        owner_token TEXT NOT NULL DEFAULT '',
+        verified_json TEXT NOT NULL DEFAULT '[]',
+        pass_key_id INTEGER,
+        active_crawl_id INTEGER,
+        last_refusal TEXT,
+        last_refusal_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_chatbots_user ON chatbots(user_id)",
+    """CREATE TABLE IF NOT EXISTS chatbot_crawls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot_id INTEGER NOT NULL REFERENCES chatbots(id) ON DELETE CASCADE,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'running',   -- running|ok|over_cap|too_many_failed|unverified|failed
+        tokens INTEGER NOT NULL DEFAULT 0,
+        pages_ok INTEGER NOT NULL DEFAULT 0,
+        pages_failed INTEGER NOT NULL DEFAULT 0,
+        reason TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS chatbot_pages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        crawl_id INTEGER NOT NULL REFERENCES chatbot_crawls(id) ON DELETE CASCADE,
+        url TEXT NOT NULL,
+        title TEXT,
+        lang TEXT,
+        text TEXT,
+        tokens INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_chatbot_pages_crawl ON chatbot_pages(crawl_id)",
+    """CREATE TABLE IF NOT EXISTS chatbot_conversations (
+        id TEXT PRIMARY KEY,
+        bot_id INTEGER NOT NULL REFERENCES chatbots(id) ON DELETE CASCADE,
+        started_at INTEGER NOT NULL,
+        last_at INTEGER NOT NULL,
+        page_url TEXT,
+        ip_hash TEXT,
+        messages INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_chatbot_conv_bot ON chatbot_conversations(bot_id, last_at)",
+    """CREATE TABLE IF NOT EXISTS chatbot_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL REFERENCES chatbot_conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        cut INTEGER NOT NULL DEFAULT 0,
+        ip_hash TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_chatbot_msg_conv ON chatbot_messages(conversation_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chatbot_msg_ip ON chatbot_messages(ip_hash, at)",
     # USD per million tokens per model glob; the longest matching pattern wins.
     """CREATE TABLE IF NOT EXISTS api_rates (
         pattern TEXT PRIMARY KEY,
@@ -702,6 +771,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
                          (a["user_id"], a["key_hash"], a["key_prefix"], a["label"], a["created_at"], a["last_used_at"], a["key_hash"]))
         conn.execute(f"UPDATE api_keys SET revoked_at=? WHERE id IN ({','.join('?' * len(live))})", (now, *(a["id"] for a in live)))
         audit(conn, None, "api_keys_to_pass_keys", "gateway", {"keys": len(live)})
+    if "chatbot_id" not in _columns(conn, "pass_keys"):   # the key a site chatbot answers on (design 2026-11-29)
+        conn.execute("ALTER TABLE pass_keys ADD COLUMN chatbot_id INTEGER")
     # ---- serve from every linked subscription (design 2026-11-24): accounts named on each row ----
     if "account" not in _columns(conn, "requests"):
         conn.execute("ALTER TABLE requests ADD COLUMN account TEXT DEFAULT 'default'")
@@ -1181,5 +1252,12 @@ def cleanup(conn: sqlite3.Connection, retention_days: int, keep_usage: bool = Fa
         # A chat that never linked and has been silent 180 days, with its messages (cascade).
         "telegram_chats": conn.execute("DELETE FROM telegram_chats WHERE user_id IS NULL AND last_seen<?",
                                        (int(now) - 180 * 86400,)).rowcount,
+        # Transcripts: 30 days after the last message, messages with them (cascade).
+        "chatbot_conversations": conn.execute("DELETE FROM chatbot_conversations WHERE last_at<?",
+                                              (int(now) - 30 * 86400,)).rowcount,
+        # A crawl nobody serves from: neither a bot's active crawl nor its latest one (pages cascade).
+        "chatbot_crawls": conn.execute(
+            "DELETE FROM chatbot_crawls WHERE id NOT IN (SELECT active_crawl_id FROM chatbots WHERE active_crawl_id IS NOT NULL) "
+            "AND id NOT IN (SELECT MAX(id) FROM chatbot_crawls GROUP BY bot_id)").rowcount,
     }
     return out

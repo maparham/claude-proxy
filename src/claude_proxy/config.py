@@ -229,6 +229,15 @@ class TelegramConfig:
 
 
 @dataclass
+class ChatbotsConfig:
+    """[chatbots] (site chatbots design 2026-11-29): a chat box for any website, answering from its crawled pages."""
+    enabled: bool = False
+    public_url: str = ""   # where the widget and chat app are served (bot.rahkar.pro); https when enabled
+    port: int = 0          # the chat app's own listener; 0: not started
+    default_model: str = "claude-haiku-5-5"
+
+
+@dataclass
 class DBConfig:
     path: str = field(default_factory=_default_db)
 
@@ -488,6 +497,7 @@ class Config:
     email: EmailConfig | None = None      # None without an [email] section: no mail is sent
     zarinpal: ZarinpalConfig | None = None   # None without a [zarinpal] section: no online payment
     telegram: TelegramConfig | None = None   # None without a [telegram] section: no bot
+    chatbots: ChatbotsConfig = field(default_factory=ChatbotsConfig)
     pricing: Pricing = field(default_factory=Pricing)
     routes: list[Route] = field(default_factory=_default_routes)
     retention_days: int = 180
@@ -586,5 +596,19 @@ class Config:
             if not isinstance(hook, str) or (hook and not hook.startswith("https://")):
                 raise ConfigError(f"{toml_path}: [telegram] webhook_url must be an https URL (Telegram delivers only over https)")
             cfg.telegram = TelegramConfig(bot_username=name, admin_chat_id=chat, webhook_url=hook)
+        if "chatbots" in data:
+            cb = data["chatbots"]
+            if set(cb) - {"enabled", "public_url", "port", "default_model"}:
+                raise ConfigError(f"{toml_path}: [chatbots] takes only enabled, public_url, port and default_model")
+            on, url, port, model = cb.get("enabled", False), cb.get("public_url", ""), cb.get("port", 0), cb.get("default_model", "claude-haiku-5-5")
+            if not isinstance(on, bool):
+                raise ConfigError(f"{toml_path}: [chatbots] enabled must be true or false")
+            if not isinstance(url, str) or (on and not url.startswith("https://")):
+                raise ConfigError(f"{toml_path}: [chatbots] public_url must be an https URL while chatbots are enabled")
+            if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+                raise ConfigError(f"{toml_path}: [chatbots] port must be a whole number from 0 to 65535")
+            if not isinstance(model, str) or not model:
+                raise ConfigError(f"{toml_path}: [chatbots] default_model must be a model name")
+            cfg.chatbots = ChatbotsConfig(enabled=on, public_url=url, port=port, default_model=model)
         cfg.config_file = toml_path
         return cfg

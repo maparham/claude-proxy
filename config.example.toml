@@ -116,3 +116,11 @@ model_info = { "muse-spark" = { context = 1048576, output = 32000, display_name 
 # [zarinpal]
 # sandbox = false
 # vat_percent = 10   # VAT added on top of every price, in every currency (USD × rate × 1.10); receipts and price lists say so
+
+# Site chatbots (docs/superpowers/specs/2026-11-29-site-chatbots-design.md): a chat box for any website, answering from
+# its crawled pages on the owner's pass. The chat app and widget are served from public_url on their own port.
+# [chatbots]
+# enabled = false
+# public_url = "https://bot.rahkar.pro"   # https, required when enabled
+# port = 0                                # the chat app's listener; 0: not started
+# default_model = "claude-haiku-5-5"
