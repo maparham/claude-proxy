@@ -1854,6 +1854,14 @@ async function ticketAction(act, tk, list) {
     if (r.dates_kept) infoInline(t("tk.cancelled"), t("tk.dates_kept", { reason: iso(r.reason) }));
   } catch (e) { alertInline(e.message); }
 }
+// Why a pass misses a subscription, in a few words for the grant dialog's picker; the full reason is its hover title
+// and, for the one picked, the preview's red line. A reason not recognised stays whole.
+const MISFIT_SHORT = [[/^5-hour shares would reach ([\d.]+)%/, "tk.why_5h_sold"], [/^The current 5-hour window has/, "tk.why_5h_now"],
+  [/^(This week has|The week of .* would hold)/, "tk.why_week"], [/^The subscription ends/, "tk.why_sub_end"], [/^No fresh usage report/, "tk.why_no_report"]];
+function misfitShort(reason) {
+  for (const [re, k] of MISFIT_SHORT) { const m = re.exec(reason); if (m) return t(k, { v: m[1] ? fmtShare(+m[1]) : "" }); }
+  return errMsg(reason);
+}
 // `pre`, from an order: {order_id, user, tier, length, currency}. The user is fixed to the order's account, and the
 // grant carries order_id, so the server closes the order with it or refuses both (spec section 7).
 function grantDialog(users, pre = null) {
@@ -1890,9 +1898,9 @@ function grantDialog(users, pre = null) {
   const fillAccounts = (p) => {
     if (!f.account) return;
     const pick = chosen || p.account;
-    const name = (r) => esc(t(r.fits ? "tk.account_free" : "tk.account_misfit", { label: acctLabel(r.account), v: new Intl.NumberFormat(LOC, { maximumFractionDigits: 2 }).format(r.free_pro_weeks), reason: errMsg(r.reason || "") }));
+    const name = (r) => esc(t(r.fits ? "tk.account_free" : "tk.account_misfit", { label: acctLabel(r.account), v: new Intl.NumberFormat(LOC, { maximumFractionDigits: 2 }).format(r.free_pro_weeks), reason: misfitShort(r.reason || "") }));
     f.account.innerHTML = (pick ? "" : `<option value="" selected>${t("tk.account_none")}</option>`) +
-      (p.accounts || []).map((r) => `<option value="${esc(r.account)}"${r.account === pick ? " selected" : ""}>${name(r)}</option>`).join("");
+      (p.accounts || []).map((r) => `<option value="${esc(r.account)}"${r.account === pick ? " selected" : ""}${r.fits ? "" : ` title="${esc(errMsg(r.reason || ""))}"`}>${name(r)}</option>`).join("");
   };
   const refresh = async () => {
     $("#grant-err", d).textContent = "";
