@@ -18,6 +18,12 @@ REJECT_RPM = "pass_key_rpm"
 REJECT_ROUTE = "pass_key_route"
 PASS_KEY_MAX_INFLIGHT = 4             # the apps' share of the user's in-flight cap
 PASS_KEY_RPM = 60
+# Site chatbots (design 2026-11-29) answer on hidden pass keys (pass_keys.chatbot_id) with their own allowance, per owner
+# across all their bots. BOT_MAX_INFLIGHT + PASS_KEY_MAX_INFLIGHT stays below [limits] max_inflight, so Claude Code keeps slots.
+BOT_MAX_INFLIGHT = 2
+BOT_RPM = 30
+REJECT_BOT_INFLIGHT = "chatbot_inflight"
+REJECT_BOT_RPM = "chatbot_rpm"
 
 
 class PassKeyError(ValueError):
@@ -94,23 +100,38 @@ def _err(status: int, kind: str, etype: str, msg: str, retry_after: int | None =
     return limits.Decision(status, kind, {"type": "error", "error": {"type": etype, "message": msg}}, retry_after)
 
 
+def _recent(conn, user_id: int, now: float, bots: bool) -> int:
+    """The served requests in the last minute on the user's chatbot keys (`bots`), else on their other app keys: the
+    apps and the bots each have their own rpm. Only these rate queries tell the two apart; pass use counts both."""
+    which = "IS NOT NULL" if bots else "IS NULL"
+    return conn.execute("SELECT COUNT(*) FROM requests WHERE user_id=? AND rejected_by IS NULL AND started_at>=? AND pass_key_id IN "
+                        f"(SELECT id FROM pass_keys WHERE user_id=? AND chatbot_id {which})", (user_id, now - 60, user_id)).fetchone()[0]
+
+
 def evaluate(conn, cfg, user_id: int, model: str | None, path: str, inflight: int = 0, pass_inflight: int = 0,
-             pass_metered_inflight: int = 0, now: float | None = None, served: dict | None = None) -> limits.Decision | None:
+             pass_metered_inflight: int = 0, now: float | None = None, served: dict | None = None, bot: bool = False,
+             bot_inflight: int = 0) -> limits.Decision | None:
     """None to serve a pass-key request, or the rejection to send. Only a running pass serves it (never hand-set limits,
     never a free trial waiting to start: that starts with Claude Code's first request). `inflight`: the user's requests in
     flight, Claude Code and apps together; `pass_inflight`: all the apps' requests in flight (for the rpm); `pass_metered_inflight`: the metered ones (the apps' cap). The pass's own limits then apply as to Claude
-    Code, so the apps can never get around them (they share the same use)."""
+    Code, so the apps can never get around them (they share the same use). With `bot`, a chatbot's request: the bots'
+    own in-flight cap (`bot_inflight`, all the owner's bots) and rpm replace the apps' ones; the pass's limits apply alike."""
     now = time.time() if now is None else now
     if not (cfg.tickets.enabled and tickets.is_gated(conn, user_id) and tickets.running(conn, user_id, now)):
         return _err(403, NO_PASS, "permission_error", "This key works while you have a running pass.")
     if model is not None and cfg.route_for(model) is not None:
         # limits.evaluate lets a gated user's routed model through on a hand-set cost limit: that would be hand-set limits.
         return _err(403, REJECT_ROUTE, "permission_error", "Pass app keys work with Claude models only.")
+    if bot:
+        if bot_inflight >= BOT_MAX_INFLIGHT:
+            return _err(429, REJECT_BOT_INFLIGHT, "rate_limit_error",
+                        f"At most {BOT_MAX_INFLIGHT} chatbot requests may run at once; wait for one to finish.", 1)
+        if _recent(conn, user_id, now, bots=True) + bot_inflight >= BOT_RPM:
+            return _err(429, REJECT_BOT_RPM, "rate_limit_error", f"Chatbots may make {BOT_RPM} requests a minute; try again shortly.", 60)
+        return limits.evaluate(conn, cfg, user_id, model, path, now=now, inflight=inflight, served=served, autostart=False)
     if path != COUNT_TOKENS_PATH and model is not None and pass_metered_inflight >= PASS_KEY_MAX_INFLIGHT:
         return _err(429, REJECT_INFLIGHT, "rate_limit_error",
                     f"At most {PASS_KEY_MAX_INFLIGHT} requests from app keys may run at once; wait for one to finish.", 1)
-    recent = conn.execute("SELECT COUNT(*) FROM requests WHERE user_id=? AND pass_key_id IS NOT NULL AND rejected_by IS NULL "
-                          "AND started_at>=?", (user_id, now - 60)).fetchone()[0]
-    if recent + pass_inflight >= PASS_KEY_RPM:
+    if _recent(conn, user_id, now, bots=False) + pass_inflight >= PASS_KEY_RPM:
         return _err(429, REJECT_RPM, "rate_limit_error", f"App keys may make {PASS_KEY_RPM} requests a minute; try again shortly.", 60)
     return limits.evaluate(conn, cfg, user_id, model, path, now=now, inflight=inflight, served=served, autostart=False)

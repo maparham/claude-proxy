@@ -29,14 +29,16 @@ def _capacity(att, now) -> float:
     return min(100.0, max(0.0, 100.0 - att["unattributed"]))
 
 
-def _weighted_since(conn, cfg, user_id, since, now, ticket_id: int | None = None) -> float:
+def _weighted_since(conn, cfg, user_id, since, now, ticket_id: int | None = None, pass_key_id: int | None = None) -> float:
     """The user's weighted Anthropic tokens that ended in (since, now], weighed as quota.observed_rate weighs them;
-    with `ticket_id`, only those that pass served."""
+    with `ticket_id`, only those that pass served; with `pass_key_id`, only that key's (a chatbot's share of its pass)."""
     span = ("user_id=? AND provider='anthropic' AND rejected_by IS NULL AND path!=? AND api_key_id IS NULL "
             "AND ended_at>? AND ended_at<=?")
     params = (user_id, COUNT_TOKENS_PATH, since, now)
     if ticket_id is not None:
         span, params = span + " AND ticket_id=?", (*params, ticket_id)
+    if pass_key_id is not None:
+        span, params = span + " AND pass_key_id=?", (*params, pass_key_id)
     models = [m for (m,) in conn.execute(f"SELECT DISTINCT model FROM requests WHERE {span}", params)]
     w, args = quota.weighted_sql(cfg.pricing, models)
     return float(conn.execute(f"SELECT COALESCE(SUM({w}), 0) FROM requests WHERE {span}", (*args, *params)).fetchone()[0])

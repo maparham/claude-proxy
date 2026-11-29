@@ -225,9 +225,16 @@ async def test_count_tokens_do_not_use_the_apps_cap(penv, anthropic):
 
 
 def test_usage_queries_never_filter_pass_key():
+    import inspect
+    from claude_proxy import capacity
     for name in ("limits.py", "capacity.py", "tickets.py", "quota.py", "trials.py", "usage.py", "estimates.py"):
-        assert "pass_key_id" not in (SRC / name).read_text(), name
-    allowed = {"passkeys.py", "db.py", "app.py", "web.py"}
+        text = (SRC / name).read_text()
+        if name == "capacity.py":
+            # Only _weighted_since may take a key, for a chatbot's share of its pass (chatbots/gate.py); no pass-use
+            # caller in these files passes one.
+            text = text.replace(inspect.getsource(capacity._weighted_since), "")
+        assert "pass_key_id" not in text, name
+    allowed = {"passkeys.py", "db.py", "app.py", "web.py", "capacity.py"}
     assert {p.name for p in SRC.glob("*.py") if "pass_key_id" in p.read_text()} <= allowed
 
 
