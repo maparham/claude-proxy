@@ -236,6 +236,8 @@ def test_usage_queries_never_filter_pass_key():
         assert "pass_key_id" not in text, name
     allowed = {"passkeys.py", "db.py", "app.py", "web.py", "capacity.py"}
     assert {p.name for p in SRC.glob("*.py") if "pass_key_id" in p.read_text()} <= allowed
+    # A chatbot's rows carry its key: only its gate (the bot cap and rpm) and its store may name it.
+    assert {p.name for p in (SRC / "chatbots").glob("*.py") if "pass_key_id" in p.read_text()} <= {"gate.py", "store.py"}
 
 
 async def test_slots_released_on_failure(penv, anthropic):

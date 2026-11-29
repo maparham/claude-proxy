@@ -90,7 +90,8 @@ class Inflight:
 
 def inflight_of(gw: Gateway, attr: str = "inflight") -> Inflight:
     """The gateway's registry, made on first use so every Gateway (and every test's) has its own. Pass app keys
-    count in the shared one and also in "pass_inflight", the apps' share (passkeys.PASS_KEY_MAX_INFLIGHT)."""
+    count in the shared one and also in "pass_inflight", the apps' share (passkeys.PASS_KEY_MAX_INFLIGHT); a chatbot's
+    request in "bot_inflight" instead (passkeys.BOT_MAX_INFLIGHT)."""
     reg = getattr(gw, attr, None)
     if reg is None:
         reg = Inflight()
@@ -291,43 +292,82 @@ async def read_body(request: Request, cap: int) -> bytes | None:
     return bytes(buf)
 
 
+# serve's client_ip default: the address the request came from, as handle records it.
+FROM_REQUEST = object()
+
+
+def _client_ip(request: Request) -> str | None:
+    # Behind a proxy on the same host (cloudflared, Caddy), uvicorn takes the client's address from X-Forwarded-For: it
+    # trusts it only from 127.0.0.1. A proxy reaching the gateway from elsewhere (a Docker bridge) would be recorded instead.
+    return request.client.host[:64] if request.client else None
+
+
+def internal_request(body: bytes, headers: dict[str, str] | None = None) -> Request:
+    """A request the gateway makes itself (a chatbot's reply), for serve: POST /v1/messages with `body`, from no client."""
+    hdrs = {"content-type": "application/json", "anthropic-version": "2023-06-01"}
+    hdrs.update({k.lower(): v for k, v in (headers or {}).items()})
+    sent = False
+
+    async def receive() -> dict:
+        nonlocal sent
+        if sent:
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    scope = {"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": "/v1/messages",
+             "raw_path": b"/v1/messages", "root_path": "", "query_string": b"", "client": None, "server": None,
+             "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in hdrs.items()]}
+    return Request(scope, receive)
+
+
 async def handle(gw: Gateway, request: Request, path: str) -> Response:
-    cfg = gw.cfg
-    inflight = inflight_of(gw)
-    pass_reg = inflight_of(gw, "pass_inflight")
-    pass_metered_reg = inflight_of(gw, "pass_metered_inflight")
     started = time.time()
     if not should_forward(path):
         return api_error(404, "not_found_error", f"Not found: {path}")
+    try:
+        user = await gw.db.run(authenticate, request.headers)
+    except AuthError as e:
+        row = {"started_at": started, "method": request.method, "path": path, "ip": _client_ip(request), "account": None,
+               "ended_at": time.time(), "user_id": None, "status": e.status, "stream": 0, "complete": 1,
+               "error_type": e.body["error"]["type"], "rejected_by": "auth"}
+        if await asyncio.shield(gw.db.run(_save, row, None, None, None)):
+            mail.spawn(geo.locate(gw, row["ip"]))
+        return JSONResponse(status_code=e.status, content=e.body)
+    return await serve(gw, request, path, user)
 
-    # Behind a proxy on the same host (cloudflared, Caddy), uvicorn takes the client's address from X-Forwarded-For: it
-    # trusts it only from 127.0.0.1. A proxy reaching the gateway from elsewhere (a Docker bridge) would be recorded instead.
-    base = {"started_at": started, "method": request.method, "path": path, "ip": request.client.host[:64] if request.client else None}
+
+async def serve(gw: Gateway, request: Request, path: str, user: dict, *, keep_contents: bool = True,
+                client_ip: str | None | object = FROM_REQUEST) -> Response:
+    """An authenticated request, from limits to the relayed reply and its row. `user` may be a chatbot's principal
+    (chatbots.store.principal, `chatbot_id` set): served by its owner's pass like a pass app key, but counted in the
+    bots' in-flight registry instead of the apps' ones, with no contents, prompt or address kept. `keep_contents`
+    False keeps no contents for any key; `client_ip` replaces the request's address in the row."""
+    cfg = gw.cfg
+    is_bot = user.get("chatbot_id") is not None
+    inflight = inflight_of(gw)
+    pass_reg = inflight_of(gw, "pass_inflight")
+    pass_metered_reg = inflight_of(gw, "pass_metered_inflight")
+    bot_reg = inflight_of(gw, "bot_inflight")
+    started = time.time()
+    ip = None if is_bot else _client_ip(request) if client_ip is FROM_REQUEST else client_ip
+    base = {"started_at": started, "method": request.method, "path": path, "ip": ip}
     base["account"] = None   # the subscription account serving it, once known; refused before that, none
-    held = False   # this request is counted in `inflight` until it is recorded
-    pass_held = False   # likewise in `pass_reg` (a pass app key's request)
-    pass_metered_held = False   # likewise in `pass_metered_reg` (a pass app key's metered request)
+    holding: list[Inflight] = []   # the registries this request is counted in until it is recorded
     prompt = None  # what the person typed in this request (prompts.py), kept with its row however it ends
 
     async def record(title: str | None = None, content: tuple | None = None, **kw) -> None:
         # The slot is given back once the row is written, never before: between the two the request would count
         # nowhere, and a burst could pass limits it should not. Shielded, so a client disconnect (which cancels the
         # relay) still records and charges the request and frees its slot.
-        nonlocal held, pass_held, pass_metered_held
         fut = gw.db.run(_save, {**base, "ended_at": time.time(), **kw}, title, content, prompt)
-        regs = ([inflight] if held else []) + ([pass_reg] if pass_held else []) + ([pass_metered_reg] if pass_metered_held else [])
-        if regs:
-            uid = base["user_id"]
+        if holding:
+            regs, uid = list(holding), base["user_id"]
             fut.add_done_callback(lambda _: [r.release(uid) for r in regs])
-            held = pass_held = pass_metered_held = False
+            holding.clear()
         if await asyncio.shield(fut):
             mail.spawn(geo.locate(gw, base["ip"]))
 
-    try:
-        user = await gw.db.run(authenticate, request.headers)
-    except AuthError as e:
-        await record(user_id=None, status=e.status, stream=0, complete=1, error_type=e.body["error"]["type"], rejected_by="auth")
-        return JSONResponse(status_code=e.status, content=e.body)
     base["user_id"] = user["id"]
     is_admin = user["role"] == "admin"   # a pass app key is never an admin's (db.find_user_by_key), so its replies are always scrubbed
     is_pass = user["key_scope"] == "pass"   # a pass app key (passkeys.py): served and counted by the user's running pass
@@ -346,8 +386,9 @@ async def handle(gw: Gateway, request: Request, path: str) -> Response:
     base["model"] = model
     base["requested_model"] = model
     wants_title = bool(base["session_id"]) and path == "/v1/messages" and titles.is_title_request(data)
-    client_body = body if contents.wanted(is_pass, base["session_id"], request.method, path) else None
-    if not wants_title and prompts.wanted(base["session_id"], request.method, path, request.headers, data):
+    keep = is_pass and keep_contents and not is_bot
+    client_body = body if contents.wanted(keep, base["session_id"], request.method, path) else None
+    if not is_bot and not wants_title and prompts.wanted(base["session_id"], request.method, path, request.headers, data):
         try:
             prompt = prompts.extract(data)
         except Exception:   # never affects forwarding
@@ -389,35 +430,32 @@ async def handle(gw: Gateway, request: Request, path: str) -> Response:
     held_now = inflight.get(user["id"]) if metered else 0
     # A pass app key holds an app slot for everything it forwards (its rpm counts token counts and the model list too),
     # and a shared slot only when metered, as Claude Code does: the apps share the user's cap with Claude Code.
-    pass_held_now = pass_reg.get(user["id"]) if is_pass else 0
+    pass_held_now = pass_reg.get(user["id"]) if is_pass and not is_bot else 0
     # The apps' cap (PASS_KEY_MAX_INFLIGHT) counts metered requests only: token counts and model lists must not use it up.
-    pass_metered_now = pass_metered_reg.get(user["id"]) if is_pass else 0
+    pass_metered_now = pass_metered_reg.get(user["id"]) if is_pass and not is_bot else 0
+    # A chatbot holds a bot slot instead (all the owner's bots: passkeys.BOT_MAX_INFLIGHT), never an app one.
+    bot_held_now = bot_reg.get(user["id"]) if is_bot else 0
     # Taken before the check, which yields to the loop: a request arriving meanwhile counts this one.
-    if metered:
-        inflight.acquire(user["id"])
-        held = True
-    if is_pass:
-        pass_reg.acquire(user["id"])
-        pass_held = True
-        if metered:
-            pass_metered_reg.acquire(user["id"])
-            pass_metered_held = True
+    take = [inflight] if metered else []
+    if is_bot:
+        take.append(bot_reg)
+    elif is_pass:
+        take += [pass_reg, pass_metered_reg] if metered else [pass_reg]
+    for reg in take:
+        reg.acquire(user["id"])
+        holding.append(reg)
 
     def let_go() -> None:
-        nonlocal held, pass_held, pass_metered_held
-        if held:
-            inflight.release(user["id"])
-            held = False
-        if pass_held:
-            pass_reg.release(user["id"])
-            pass_held = False
-        if pass_metered_held:
-            pass_metered_reg.release(user["id"])
-            pass_metered_held = False
+        for reg in holding:
+            reg.release(user["id"])
+        holding.clear()
 
     served: dict = {}   # the pass serving the request (limits.evaluate): its row counts toward that pass alone
     try:
-        if is_pass:
+        if is_bot:
+            decision = await gw.db.run(passkeys.evaluate, cfg, user["id"], model, path, inflight=held_now, served=served,
+                                       bot=True, bot_inflight=bot_held_now)
+        elif is_pass:
             decision = await gw.db.run(passkeys.evaluate, cfg, user["id"], model, path, inflight=held_now,
                                        pass_inflight=pass_held_now,
                                        pass_metered_inflight=pass_metered_now, served=served)
