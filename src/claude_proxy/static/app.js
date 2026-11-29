@@ -1741,6 +1741,26 @@ async function renderTickets(main) {
        <div class="meter stack week">${p5.filter(([, v]) => v > 0).map(([k, v]) => `<span class="seg-${k}" style="width:${Math.max(0, Math.min(100, v * sc5))}%"></span>`).join("")}</div>
        <div class="legend week-legend">${p5.map(([k, v]) => `<span><i class="seg-${k}"></i>${t(`tk.seg_${k}`, { v: pts(v) })}</span>`).join("")}</div>`
     : `<div class="limit-row" style="margin-top:8px"><span>${t("tk.five_now")}</span><span class="num">${t("tk.of", { v: fmtPct(f.now, 1), max: fmtShare(f.max_sold_5h_pct) })}</span></div>${pct(f.now, f.max_sold_5h_pct)}`;
+  // The 5-hour shares sold over the next 30 days (capacity.summary's steps_30d): one bar per stretch the sum holds,
+  // as tall as its share of max_sold_5h_pct, red where it's full; the line says when room opens or runs out.
+  const st = f.steps_30d || [], cap5 = f.max_sold_5h_pct, s0 = st.length ? st[0][0] : 0, span = 30 * 86400;
+  const full = (v) => v >= cap5 - 1e-9, freeOf = (v) => fmtShare(Math.max(0, cap5 - v));
+  const ends = st.map((p, i) => (i + 1 < st.length ? st[i + 1][0] : s0 + span));
+  const sDate = (x) => new Date(x * 1000).toLocaleDateString(LOC, { month: "short", day: "numeric" });
+  let fiveLine = "";
+  if (st.length) {
+    if (full(st[0][1])) {
+      const open = st.find((p) => !full(p[1]));
+      fiveLine = open ? t("tk.five_full_until", { date: fmtDate(open[0]), v: freeOf(open[1]) }) : t("tk.five_full_30");
+    } else {
+      const shut = st.find((p) => full(p[1]));
+      fiveLine = shut ? t("tk.five_full_from", { v: freeOf(st[0][1]), date: fmtDate(shut[0]) })
+        : t("tk.five_min_free", { v: freeOf(Math.max(...st.map((p) => p[1]))) });
+    }
+  }
+  const fiveStrip = st.length ? `<div class="limit-row" style="margin-top:8px"><span>${t("tk.five_strip")}</span><span class="num">${esc(fiveLine)}</span></div>
+        <div class="strip5">${st.map(([a, v], i) => `<span class="${full(v) ? "full" : ""}" style="width:${((ends[i] - a) / span) * 100}%" title="${esc(`${fmtDate(a)} – ${fmtDate(ends[i])}: ${t("tk.of", { v: fmtShare(v), max: fmtShare(cap5) })}`)}"><i style="height:${Math.max(v > 0 ? 4 : 0, Math.min(100, (v / Math.max(1, cap5)) * 100))}%"></i></span>`).join("")}</div>
+        <div class="strip5-axis"><span>${sDate(s0)}</span><span>${sDate(s0 + span / 2)}</span><span>${sDate(s0 + span)}</span></div>` : "";
   main.innerHTML = `<section class="view"><h2>${t("tab.tickets")}</h2>
     <p class="lede">${t("tk.lede")}</p>
     <div class="grid">
@@ -1749,7 +1769,7 @@ async function renderTickets(main) {
         <p class="sub">${t("tk.sold_week", { sold: pts(w.sold), returned: pts(w.returned) })}</p>
         ${cap.peak_week ? `<div class="limit-row" style="margin-top:8px"><span>${t("tk.peak_week", { date: fmtDate(cap.peak_week.start) })}</span><span class="num">${t("tk.of", { v: pts(cap.peak_week.sold), max: fmtShare(w.max_sold_pct) })}</span></div>${pct(cap.peak_week.sold, w.max_sold_pct)}` : ""}
         ${fiveMeter}
-        <div class="limit-row" style="margin-top:8px"><span>${t("tk.five_peak")}</span><span class="num">${t("tk.of", { v: fmtPct(f.peak_30d, 1), max: fmtShare(f.max_sold_5h_pct) })}</span></div>${pct(f.peak_30d, f.max_sold_5h_pct)}
+        ${fiveStrip}
         <div class="limit-row" style="margin-top:8px"><span>${t("sub.end")}</span><span class="num">${cap.subscription_end ? fmtDate(cap.subscription_end) : "—"} <a href="#" id="sub-end-edit">${t("sub.end_edit")}</a></span></div>
         ${cap.subscription_end ? "" : `<p class="error">${t("sub.end_unset", { date: w.end ? fmtDate(w.end) : "—" })}</p>`}
         ${cap.hand_set_7d_pct ? `<p class="sub" style="margin-top:12px">${t("tk.hand_set", { v: fmtShare(cap.hand_set_7d_pct) })}</p>` : ""}</div>

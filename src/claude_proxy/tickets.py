@@ -692,6 +692,26 @@ def _starts_within(conn, account: str, starts_at: int, ends_at: int, exclude=Non
     return pts
 
 
+def _ends_within(conn, account: str, starts_at: float, ends_at: float) -> set[int]:
+    """Every ticket or bonus end strictly inside (starts_at, ends_at): the places sold(t) can fall."""
+    pts = {r[0] for r in conn.execute(f"SELECT {db.TICKET_EFFECTIVE_END} FROM tickets t WHERE t.account=? AND t.cancelled_at IS NULL "
+                                      f"AND {db.TICKET_EFFECTIVE_END}>? AND {db.TICKET_EFFECTIVE_END}<?", (account, starts_at, ends_at))}
+    pts |= {r[0] for r in conn.execute("SELECT b.ends_at FROM ticket_bonuses b JOIN tickets t ON t.id=b.ticket_id WHERE t.account=? "
+                                       "AND t.cancelled_at IS NULL AND b.cancelled_at IS NULL AND b.ends_at>? AND b.ends_at<?",
+                                       (account, starts_at, ends_at))}
+    return pts
+
+
+def steps(conn: sqlite3.Connection, account: str, starts_at: float, ends_at: float) -> list[list[float]]:
+    """sold(t) over [starts_at, ends_at) as [time, sum] pairs, one wherever the sum changes (the first at starts_at)."""
+    out: list[list[float]] = []
+    for p in sorted({starts_at, *_starts_within(conn, account, starts_at, ends_at), *_ends_within(conn, account, starts_at, ends_at)}):
+        v = sold_at(conn, account, p)
+        if not out or abs(out[-1][1] - v) > 1e-9:
+            out.append([p, v])
+    return out
+
+
 def check_capacity(conn: sqlite3.Connection, cfg: Config, account: str, share_5h: float, starts_at: int, ends_at: int,
                    exclude=None) -> None:
     """The 5-hour check (2026-11-04 spec, §2 check 3): sold(t) + share_5h <= max_sold_5h_pct at the period's start and

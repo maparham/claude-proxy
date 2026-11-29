@@ -176,7 +176,11 @@ def test_capacity_panel_reports_the_5h_sum_now_and_its_peak_over_30_days(db):
     grant(conn, cfg, ids, tier="lite", length="month")
     live(conn, NOW + 10 * DAY)
     grant(conn, cfg, ids, who="bob", tier="standard", length="day", now=NOW + 10 * DAY, confirm_stale_rate=True)
-    assert tickets.capacity(conn, cfg, NOW, "default")["five_hour"] == {"now": 5, "peak_30d": 30, "max_sold_5h_pct": 100, "window": None}
+    f = tickets.capacity(conn, cfg, NOW, "default")["five_hour"]
+    steps = f.pop("steps_30d")
+    assert f == {"now": 5, "peak_30d": 30, "max_sold_5h_pct": 100, "window": None}
+    assert steps[:3] == [[NOW, 5], [NOW + 10 * DAY, 30], [NOW + 11 * DAY, 5]]   # each change in the sum, from now on
+    assert all(NOW <= t < NOW + 30 * DAY for t, _ in steps)
     assert tickets.capacity(conn, cfg, NOW + 31 * DAY, "default")["five_hour"]["now"] == 0
 
 

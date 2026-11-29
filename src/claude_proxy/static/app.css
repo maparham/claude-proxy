@@ -148,6 +148,11 @@ input.search { width: 18rem; max-width: 100%; }
 .meter { height: 6px; border-radius: 3px; background: var(--grid); overflow: hidden; margin-top: 4px; min-width: 90px; }
 .meter > span { display: block; height: 100%; border-radius: 3px; background: var(--s1); }
 .meter.stack { display: flex; }
+.strip5 { display: flex; align-items: flex-end; height: 28px; margin-top: 4px; background: var(--grid); border-radius: 3px; overflow: hidden; }
+.strip5 > span { display: flex; align-items: flex-end; height: 100%; min-width: 1px; }
+.strip5 > span > i { display: block; width: 100%; background: var(--s1); }
+.strip5 > span.full > i { background: var(--critical); }
+.strip5-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-2); margin-top: 2px; }
 .meter.stack > span { border-radius: 0; }
 /* The Capacity card's week: one colour per piece, the same on the bar and on its legend chip. */
 .meter > span.seg-used, .legend i.seg-used { background: var(--s1); }

@@ -481,7 +481,7 @@ def summary(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> 
     ws = ctx.week[0] if ctx.week else None
     later = {w: v for w, v in ctx.sold.items() if ws is not None and ws < w < now + 30 * DAY}
     peak = max(later.items(), key=lambda kv: kv[1]) if later else None
-    points = {now, *tickets._starts_within(conn, account, now, now + 30 * DAY)}
+    five = tickets.steps(conn, account, now, now + 30 * DAY)
     # Hand-set weekly shares are measured on the user's assigned account (limits._share_state): those on this one.
     hand = sum(float(r["value"]) for r in conn.execute("SELECT l.user_id, l.value FROM limits l JOIN users u ON u.id=l.user_id "
                                                        "WHERE l.kind='share_7d' AND u.account=?", (account,))
@@ -496,7 +496,7 @@ def summary(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> 
                  "max_sold_pct": cfg.tickets.max_sold_pct},
         "peak_week": {"start": peak[0], "sold": peak[1]} if peak else None,
         "five_hour": {"now": tickets.sold_at(conn, account, now), "window": five_hour_room(conn, cfg, account, now),
-                      "peak_30d": max(tickets.sold_at(conn, account, p) for p in points),
+                      "peak_30d": max(v for _, v in five), "steps_30d": five,
                       "max_sold_5h_pct": cfg.tickets.max_sold_5h_pct},
         "hand_set_7d_pct": hand,
         "used_by": wu["by"],

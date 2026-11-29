@@ -398,7 +398,7 @@ def test_summary_reports_the_week_in_points(acct):                      # spec t
     assert w["sold"] == pytest.approx(40 / 7 + 20 * 3 / 7)
     assert w["returned"] == pytest.approx(40 / 7 - 1)
     assert s["peak_week"] == {"start": W[1], "sold": pytest.approx(20 * 4 / 7)}
-    assert s["five_hour"] == {"now": 20, "peak_30d": 20, "max_sold_5h_pct": 100, "window": None}   # no 5-hour report
+    assert {k: v for k, v in s["five_hour"].items() if k != "steps_30d"} == {"now": 20, "peak_30d": 20, "max_sold_5h_pct": 100, "window": None}   # no 5-hour report
     assert s["hand_set_7d_pct"] == 93
     # the reserved piece pass by pass: only the running lite week pass holds points back (the ended day pass none)
     (r,) = s["reserved_by"]
