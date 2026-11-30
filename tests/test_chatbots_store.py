@@ -68,6 +68,21 @@ def test_config_chatbots_parsed(tmp_path):
     assert _load(tmp_path, '[chatbots]\npublic_url = "http://x"\n').chatbots.enabled is False
 
 
+def test_config_chatbots_turnstile_site_key(tmp_path, caplog):
+    assert Config().chatbots.turnstile_site_key == ""
+    assert _load(tmp_path, '[chatbots]\nturnstile_site_key = "0xabc"\n').chatbots.turnstile_site_key == "0xabc"
+    with pytest.raises(ConfigError):
+        _load(tmp_path, '[chatbots]\nturnstile_site_key = 5\n')
+    on = '[chatbots]\nenabled = true\npublic_url = "https://bot.example.com"\n'
+    with caplog.at_level("WARNING"):
+        _load(tmp_path, on)
+    assert "turnstile_site_key" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load(tmp_path, on + 'turnstile_site_key = "0xabc"\n')
+    assert "turnstile_site_key" not in caplog.text
+
+
 # ---- the bot store (Task 2) ----
 from claude_proxy import passkeys  # noqa: E402
 from claude_proxy.chatbots import ChatbotError, MAX_BOTS, store  # noqa: E402

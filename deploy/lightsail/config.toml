@@ -98,3 +98,13 @@ vat_percent = 10
 bot_username = "rahkar_ai_bot"
 admin_chat_id = -5520844535
 webhook_url = "https://hooks.rahkar.pro/telegram/webhook"   # stays on the Cloudflare tunnel; Telegram cannot reach the Iranian VPS
+
+# Site chatbots (docs/superpowers/specs/2026-11-29-site-chatbots-design.md). The chat app listens on 127.0.0.1:18482;
+# the tunnel sends bot.rahkar.pro there (it trusts CF-Connecting-IP, so the port is never published).
+[chatbots]
+enabled = true
+public_url = "https://bot.rahkar.pro"
+port = 18482
+# The existing Turnstile widget (the one order requests would use); bot.rahkar.pro must be among its hostnames.
+# Set here, not in [tickets], because that would turn on visitor orders on the home page.
+turnstile_site_key = "0x4AAAAAAFNrHze8wsEPTc8r"

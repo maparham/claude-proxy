@@ -152,8 +152,9 @@ Details:
   and 18481; keep it so, because the app trusts `CF-Connecting-IP` for the visitor's address and anyone who could
   reach the port directly could forge it. Add `bot.rahkar.pro` to the cloudflared ingress as above and a proxied
   CNAME `bot` -> `<tunnel-id>.cfargotunnel.com` in Cloudflare DNS (through the tunnel, not to an IP). The chat box
-  asks visitors for a Turnstile check (action `chatbot`) with the same `[tickets] turnstile_site_key` and
-  `TURNSTILE_SECRET` as order requests: **add `bot.rahkar.pro` to that Turnstile widget's hostnames** in the
+  asks visitors for a Turnstile check (action `chatbot`) with `[chatbots] turnstile_site_key` (or, when
+  that is empty, `[tickets] turnstile_site_key`, which would also turn on home-page orders, so the live config sets the
+  chatbots one) and the same `TURNSTILE_SECRET` as order requests: **add `bot.rahkar.pro` to that Turnstile widget's hostnames** in the
   Cloudflare dashboard, or the check fails on customers' pages. A bot that is on is recrawled daily by the gateway.
 - Admin commands run in the container: `docker compose exec gateway claude-proxy status`,
   `... user add <name>`, `... limit set ...`.

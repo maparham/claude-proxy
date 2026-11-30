@@ -251,6 +251,9 @@ def create_chat_app(gw) -> FastAPI:
         return Response(loader.replace(BOT_SLOT, spec, 1), media_type="text/javascript; charset=utf-8",
                         headers={"cache-control": "public, max-age=300"})
 
+    def site_key() -> str:
+        return cfg.chatbots.turnstile_site_key or cfg.tickets.turnstile_site_key
+
     @app.get("/w/{public_id}/panel")
     async def panel_html(public_id: str, request: Request):
         bot = await known_bot(public_id)
@@ -259,7 +262,7 @@ def create_chat_app(gw) -> FastAPI:
         pages = await gw.db.run(crawl.active_pages, bot)
         conf = {"id": bot["public_id"], "name": bot["name"], "greeting": bot["greeting"], "color": bot["color"],
                 "lang": _lang(request.query_params.get("lang")), "page_urls": prompt.page_urls(pages),
-                "site_key": cfg.tickets.turnstile_site_key, "off": not bot["enabled"]}
+                "site_key": site_key(), "off": not bot["enabled"]}
         # Inside a <script>: no "<", ">" or "&" in it, so the greeting can never close the tag.
         raw = json.dumps(conf, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         ancestors = " ".join([*bot["verified"], *([dashboard] if dashboard else [])]) or "'none'"
@@ -278,7 +281,7 @@ def create_chat_app(gw) -> FastAPI:
         if body is None or not isinstance(body.get("turnstile_token"), str) or not body["turnstile_token"]:
             return _error(400, "Send the challenge's token.")
         ts_secret = cfg.tickets.turnstile_secret()
-        if not ts_secret:
+        if not ts_secret or not site_key():
             return _error(503, "The challenge is not set up.")
         ip = _client_ip(request)
         try:

@@ -269,6 +269,19 @@ async def test_start_needs_turnstile(chat_env, monkeypatch):
         assert (await c.post(url, json={"turnstile_token": "ok"})).status_code == 503
 
 
+async def test_chatbots_site_key_wins_and_is_enough(chat_env):
+    e = chat_env
+    e.cfg.chatbots.turnstile_site_key = "bot-key"
+    e.cfg.tickets.turnstile_site_key = ""
+    async with asgi_client(e.app) as c:
+        r = await c.get(f"/w/{e.bot['public_id']}/panel")
+        assert '"site_key": "bot-key"' in r.text
+        await start(c, e.bot)
+        e.cfg.chatbots.turnstile_site_key = ""
+        r = await c.post(f"/w/{e.bot['public_id']}/start", json={"turnstile_token": "ok"})
+        assert r.status_code == 503
+
+
 async def test_chat_streams_and_saves(chat_env):
     e = chat_env
     async with asgi_client(e.app) as c:

@@ -235,6 +235,7 @@ class ChatbotsConfig:
     public_url: str = ""   # where the widget and chat app are served (bot.rahkar.pro); https when enabled
     port: int = 0          # the chat app's own listener; 0: not started
     default_model: str = "claude-haiku-5-5"
+    turnstile_site_key: str = ""   # public; empty: the chat panel uses [tickets] turnstile_site_key (setting that turns on home-page orders)
 
 
 @dataclass
@@ -598,9 +599,10 @@ class Config:
             cfg.telegram = TelegramConfig(bot_username=name, admin_chat_id=chat, webhook_url=hook)
         if "chatbots" in data:
             cb = data["chatbots"]
-            if set(cb) - {"enabled", "public_url", "port", "default_model"}:
-                raise ConfigError(f"{toml_path}: [chatbots] takes only enabled, public_url, port and default_model")
+            if set(cb) - {"enabled", "public_url", "port", "default_model", "turnstile_site_key"}:
+                raise ConfigError(f"{toml_path}: [chatbots] takes only enabled, public_url, port, default_model and turnstile_site_key")
             on, url, port, model = cb.get("enabled", False), cb.get("public_url", ""), cb.get("port", 0), cb.get("default_model", "claude-haiku-5-5")
+            ts_key = cb.get("turnstile_site_key", "")
             if not isinstance(on, bool):
                 raise ConfigError(f"{toml_path}: [chatbots] enabled must be true or false")
             if not isinstance(url, str) or (on and not url.startswith("https://")):
@@ -609,6 +611,11 @@ class Config:
                 raise ConfigError(f"{toml_path}: [chatbots] port must be a whole number from 0 to 65535")
             if not isinstance(model, str) or not model:
                 raise ConfigError(f"{toml_path}: [chatbots] default_model must be a model name")
-            cfg.chatbots = ChatbotsConfig(enabled=on, public_url=url, port=port, default_model=model)
+            if not isinstance(ts_key, str):
+                raise ConfigError(f"{toml_path}: [chatbots] turnstile_site_key must be a string")
+            cfg.chatbots = ChatbotsConfig(enabled=on, public_url=url, port=port, default_model=model, turnstile_site_key=ts_key)
+            if on and not (ts_key or cfg.tickets.turnstile_site_key):
+                logger.warning("[chatbots] is enabled but neither [chatbots] nor [tickets] has a turnstile_site_key; "
+                               "the chat panel cannot start conversations")
         cfg.config_file = toml_path
         return cfg
