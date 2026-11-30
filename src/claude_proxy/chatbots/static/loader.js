@@ -61,7 +61,7 @@
     if (!frame) {
       frame = document.createElement("iframe");
       frame.title = "Chat";
-      frame.src = BOT.panel + "?lang=" + encodeURIComponent(lang) + "&page=" + encodeURIComponent(location.origin + location.pathname + location.search);
+      frame.src = BOT.panel + "?lang=" + encodeURIComponent(lang) + "&page=" + encodeURIComponent(location.origin + location.pathname);
       document.body.appendChild(frame);
     }
     frame.style.display = "";

@@ -76,3 +76,15 @@ def test_slots_and_contract_strings():
                  "Busy — try again in a moment.", "Gerade ausgelastet — gleich noch einmal versuchen.",
                  "الان شلوغ است؛ چند لحظه دیگر دوباره امتحان کنید.", 'action: "chatbot"'):
         assert line in js
+
+
+def test_messages_pick_their_own_direction():
+    js = (STATIC / "panel.js").read_text()
+    body = js[js.index("function addMsg"):js.index("function showBot")]
+    assert 'd.dir = "auto"' in body
+
+
+def test_loader_sends_the_page_without_its_query():
+    js = (STATIC / "loader.js").read_text()
+    assert "location.search" not in js and "location.href" not in js
+    assert 'encodeURIComponent(location.origin + location.pathname)' in js

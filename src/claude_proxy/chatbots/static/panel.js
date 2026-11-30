@@ -110,6 +110,7 @@
   function addMsg(kind, text) {
     const d = document.createElement("div");
     d.className = "msg " + kind;
+    d.dir = "auto";   // mixed Persian and English text lays out by its own first strong character
     d.textContent = text;
     log.appendChild(d);
     log.scrollTop = log.scrollHeight;

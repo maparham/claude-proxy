@@ -304,3 +304,26 @@ async def test_dashboard_may_frame_the_panel_only_when_on(env):  # noqa: F811
     async with asgi_client(create_dashboard_app(gw)) as c:
         got = csp(await c.get("/"))
     assert got["frame-src"] == "https://bot.example.com" and "bot.example.com" not in got["connect-src"] + got["script-src"]
+
+
+def test_every_page_error_has_a_label():
+    """CB_FETCH names every reason a crawled page can fail with: fetch's, "error" (anything else) and "parse"."""
+    import re
+    from pathlib import Path
+    src = Path(__file__).resolve().parent.parent / "src" / "claude_proxy"
+    reasons = set(re.findall(r'FetchError\("(\w+)"', (src / "chatbots" / "fetch.py").read_text())) | {"error", "parse"}
+    js = (src / "static" / "app.js").read_text()
+    block = js[js.index("const CB_FETCH = {"):]
+    block = block[:block.index("};")]
+    assert reasons - set(re.findall(r"(\w+): t\(", block)) == set()
+
+
+def test_crawl_watch_retries_a_failed_poll(tmp_path):
+    """A failed poll is tried again, at most 5 times in a row, instead of leaving the page stale."""
+    from tests.test_tickets_web import _app_fn
+    stubs = """
+    var n = 0, CB = {}, S = { tab: "chatbots" }, location = { hash: "#chatbots/7" };
+    var setTimeout = (f) => { n++; if (n < 50) f(); }, clearTimeout = () => {};
+    var api = () => { throw new Error("down"); };
+    """
+    assert _app_fn(tmp_path, ["cbWatch"], stubs + "cbWatch({}, 7); var out = n;") == 6

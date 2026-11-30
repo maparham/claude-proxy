@@ -2581,6 +2581,7 @@ const CB_CRAWL = { running: t("cb.c_running"), ok: t("cb.c_ok"), over_cap: t("cb
 const CB_FETCH = {
   not_https: t("cb.f_not_https"), blocked_address: t("cb.f_blocked_address"), dns: t("cb.f_dns"), connect: t("cb.f_connect"), too_large: t("cb.f_too_large"),
   timeout: t("cb.f_timeout"), bad_type: t("cb.f_bad_type"), status: t("cb.f_status"), too_many_redirects: t("cb.f_too_many_redirects"), off_origin: t("cb.f_off_origin"),
+  parse: t("cb.f_parse"), error: t("cb.f_error"),
 };
 const cbRefusal = (code) => (code ? esc(CB_REFUSALS[code] || code) : "—");
 const cbRefusalAt = (b) => (b.last_refusal ? `${cbRefusal(b.last_refusal)} <span class="muted nowrap">${fmtAgo(b.last_refusal_at)}</span>` : "—");
@@ -2811,13 +2812,14 @@ async function cbRedraw(main, bot) {
   $("#cb-content", main).outerHTML = cbContentCard(bot, pg);
   wireCbPage(main, bot);
 }
-// While a crawl runs, look every few seconds; redraw once it is done. Leaving the bot's page stops it.
-function cbWatch(main, id) {
+// While a crawl runs, look every few seconds; redraw once it is done. Leaving the bot's page stops it; a failed look
+// is tried again, up to 5 times in a row.
+function cbWatch(main, id, misses = 0) {
   clearTimeout(CB.poll);
   CB.poll = setTimeout(async () => {
     if (S.tab !== "chatbots" || location.hash !== `#chatbots/${id}`) return;
     let bot;
-    try { bot = (await api("/api/me/chatbots")).bots.find((b) => b.id === id); } catch { return; }
+    try { bot = (await api("/api/me/chatbots")).bots.find((b) => b.id === id); } catch { if (misses < 5) cbWatch(main, id, misses + 1); return; }
     if (!bot) return;
     if (bot.crawling) { cbWatch(main, id); return; }
     try { await cbRedraw(main, bot); } catch { /* the next render shows it */ }
