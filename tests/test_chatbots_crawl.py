@@ -274,3 +274,35 @@ async def test_recrawl_due_runs_each_bot_and_skips_one_claimed_meanwhile(db, mon
     monkeypatch.setattr(crawl, "run", fake_run)
     await cli._recrawl_due(Pool(conn))
     assert ran == [a]
+
+
+@pytest.mark.parametrize("enabled,has_pool,recrawls", [(True, True, 8), (False, True, 0), (True, False, 0)])
+async def test_maintenance_cadence(monkeypatch, enabled, has_pool, recrawls):
+    import asyncio
+    from claude_proxy import cli, estimates, orders
+    from claude_proxy.config import Config
+    cfg = Config()
+    cfg.chatbots.enabled = enabled
+    clock = [0.0]
+    sleeps, cleanups, recrawl_calls = [], [], []
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+        clock[0] += s
+        if len(sleeps) == 8:   # eight hourly wakes
+            raise asyncio.CancelledError
+
+    async def fake_recrawl(gw_db):
+        recrawl_calls.append(gw_db)
+
+    monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(cli.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(cli.db, "cleanup", lambda *a: cleanups.append(clock[0]) or {})
+    monkeypatch.setattr(estimates, "refresh_if_due", lambda *a: None)
+    monkeypatch.setattr(orders, "clear_old_ips", lambda c: 0)
+    monkeypatch.setattr(cli, "_recrawl_due", fake_recrawl)
+    with pytest.raises(asyncio.CancelledError):
+        await cli._maintenance(None, cfg, object() if has_pool else None)
+    assert sleeps == [3600] * 8
+    assert cleanups == [0.0, 6 * 3600.0]          # at the start and 6 h later, not hourly
+    assert len(recrawl_calls) == recrawls

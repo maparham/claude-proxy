@@ -8,8 +8,8 @@ DOMAIN=${2:?usage: $0 user@host domain}
 ssh "$HOST" bash -s <<REMOTE_SCRIPT
 set -euo pipefail
 CFG=/etc/cloudflared/config.yml
-sudo cp -p \$CFG \$CFG.bak-before-claude
-sudo python3 - <<PY
+RESULT=\$(sudo python3 - <<PY
+import shutil, time
 p = "\$CFG"
 s = open(p).read()
 old = "  - service: http_status:404"
@@ -19,9 +19,14 @@ for host, port in (("claude", 18480), ("dash", 18481), ("bot", 18482)):   # only
     if "hostname: %s.$DOMAIN\n" % host not in s:
         new += "  - hostname: %s.$DOMAIN\n    service: http://127.0.0.1:%d\n" % (host, port)
 if new:
+    shutil.copy2(p, p + ".bak-" + time.strftime("%Y%m%d-%H%M%S"))   # a new name each time: earlier backups stay
     open(p, "w").write(s.replace(old, new + old))
-print("added:" if new else "already configured", new.count("hostname"), "hostnames")
+n = new.count("hostname")
+print("changed: added %d hostname%s" % (n, "" if n == 1 else "s") if new else "unchanged")
 PY
+)
+echo "\$RESULT"
+if [ "\$RESULT" = unchanged ]; then echo "already configured; nothing restarted"; exit 0; fi
 sudo cloudflared tunnel --config \$CFG ingress validate | tail -1
 UNIT=\$(systemctl list-units --type=service --all | grep -o "cloudflared[^ ]*\.service" | head -1)
 sudo systemctl restart "\$UNIT"
