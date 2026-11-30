@@ -249,6 +249,21 @@ def _unverify(conn, bot: dict, passed: list[str]) -> None:
     store.set_enabled(conn, bot["id"], bot["user_id"], False)
 
 
+RECRAWL_S = 24 * 3600
+
+
+def due(conn, now: float) -> list[int]:
+    """Ids of bots that are on, whose latest crawl started over a day ago, and none running. A "running" row older
+    than STALE_S crashed: it neither blocks nor counts as a crawl."""
+    live = "NOT (status='running' AND started_at<=?)"
+    stale = int(now - STALE_S)
+    return [r["id"] for r in conn.execute(
+        "SELECT b.id FROM chatbots b WHERE b.enabled=1 "
+        f"AND NOT EXISTS (SELECT 1 FROM chatbot_crawls c WHERE c.bot_id=b.id AND c.status='running' AND c.started_at>?) "
+        f"AND COALESCE((SELECT MAX(started_at) FROM chatbot_crawls c WHERE c.bot_id=b.id AND {live}), 0)<=? "
+        "ORDER BY b.id", (stale, stale, int(now - RECRAWL_S)))]
+
+
 async def run(gw_db, bot_id: int, *, fetcher=fetchmod.fetch, now: float | None = None) -> dict:
     started = time.time() if now is None else now
     bot = await gw_db.run(store.get, bot_id)

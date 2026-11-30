@@ -17,6 +17,7 @@ Tunnels → claude-gateway → Routes → Add route → Published application:
 | `dash.rahkar.pro` | `http://127.0.0.1:18481` (DNS now points at the Iranian VPS; the route stays for rollback) |
 | `rahkar.pro` | `http://127.0.0.1:18481` (the home page, `[listener] home_url`; likewise) |
 | `hooks.rahkar.pro` | `http://127.0.0.1:18481` (Telegram's webhook, `[telegram] webhook_url`) |
+| `bot.rahkar.pro` | `http://127.0.0.1:18482` (the site chatbots' chat app, `[chatbots] public_url` and `port`) |
 
 (`apply-tunnel.sh` is for a tunnel run from a local config file.)
 
@@ -141,8 +142,19 @@ Details:
     service: http://127.0.0.1:18480
   - hostname: dash.<domain>
     service: http://127.0.0.1:18481
+  - hostname: bot.<domain>
+    service: http://127.0.0.1:18482
   ```
   plus a proxied CNAME for each hostname to `<tunnel-id>.cfargotunnel.com`.
+- Site chatbots (`[chatbots]` in `config.toml`, `enabled = true`, `public_url = "https://bot.rahkar.pro"`, `port = 18482`):
+  the chat app listens on `[listener] host` (`127.0.0.1`, from `CLAUDE_PROXY_HOST` in `docker-compose.yml`) and that port
+  only. Compose uses host networking and publishes no ports, so 18482 is reachable from this box alone, like 18480
+  and 18481; keep it so, because the app trusts `CF-Connecting-IP` for the visitor's address and anyone who could
+  reach the port directly could forge it. Add `bot.rahkar.pro` to the cloudflared ingress as above and a proxied
+  CNAME `bot` -> `<tunnel-id>.cfargotunnel.com` in Cloudflare DNS (through the tunnel, not to an IP). The chat box
+  asks visitors for a Turnstile check (action `chatbot`) with the same `[tickets] turnstile_site_key` and
+  `TURNSTILE_SECRET` as order requests: **add `bot.rahkar.pro` to that Turnstile widget's hostnames** in the
+  Cloudflare dashboard, or the check fails on customers' pages. A bot that is on is recrawled daily by the gateway.
 - Admin commands run in the container: `docker compose exec gateway claude-proxy status`,
   `... user add <name>`, `... limit set ...`.
 - Only one process may hold the subscription grant. When moving it from another host, stop that

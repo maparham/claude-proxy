@@ -358,6 +358,15 @@ them to ordinary limits. Design: `docs/superpowers/specs/2026-10-03-paid-tickets
 
 **Online payment (ZarinPal).** When passes are on, signed-in users can pay for passes online in Iranian currency (Toman) through ZarinPal. The pass is granted as soon as the payment is verified. Payments are enabled when `ZARINPAL_MERCHANT_ID` is set in `gateway.env`, `[tickets.currencies.IRT]` is configured in `config.toml`, the `[zarinpal]` section exists, and `[listener] home_url` is set. See `docs/superpowers/specs/2026-10-05-zarinpal-payments-design.md`.
 
+### Site chatbots
+
+A pass holder can put a chat box on their own website: it answers from the site's pages, which the gateway crawls, and
+the replies run on the owner's pass. Owners set a bot up on the dashboard's **Chatbots** tab (create it, prove the site
+is theirs with a meta tag, crawl, copy the snippet, read transcripts); a bot that is on is recrawled daily. It is
+configured in `[chatbots]` (`config.example.toml`) and served from its own port at `[chatbots] public_url`
+(`bot.rahkar.pro`), bound to `127.0.0.1` behind the tunnel; the visitor check is Turnstile, so `bot.rahkar.pro` must
+be among the widget's hostnames (`deploy/lightsail/README.md`). Design: `docs/superpowers/specs/2026-11-29-site-chatbots-design.md`.
+
 ### Order requests
 
 Instead of contacting the admin by hand, a buyer files an order request; it is a request, not a payment, and holds no

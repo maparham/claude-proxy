@@ -354,7 +354,7 @@ async def _serve(cfg: Config):
         print(f"chatbots:  http://{cfg.listener.host}:{cfg.chatbots.port}/w/   ({cfg.chatbots.public_url})")
     payments.warn_if_off(cfg)
     background = [asyncio.create_task(gw.run_pollers()), asyncio.create_task(gw.status_page.run()),
-                  asyncio.create_task(_maintenance(db.get_conn(cfg.db.path), cfg))]
+                  asyncio.create_task(_maintenance(db.get_conn(cfg.db.path), cfg, gw.db))]
     dash_thread = threading.Thread(target=run_dashboard, name="dashboard", daemon=True)
     dash_thread.start()
     running = asyncio.create_task(proxy.serve())
@@ -374,29 +374,58 @@ async def _serve(cfg: Config):
         await gw.aclose()
 
 
-async def _maintenance(conn, cfg: Config):
-    """`conn` is this task's own: each step runs on a worker thread, as a big retention delete would stall the loop."""
+MAINTENANCE_EVERY_S = 6 * 3600
+RECRAWL_CHECK_S = 3600
+
+
+async def _maintenance(conn, cfg: Config, gw_db=None):
+    """`conn` is this task's own: each step runs on a worker thread, as a big retention delete would stall the loop.
+    The loop wakes hourly for the chatbots' daily recrawl; the other steps keep their 6 h cadence."""
+    last = None
     while True:
-        # Each task on its own, so one failing does not skip the other.
+        if last is None or time.monotonic() - last >= MAINTENANCE_EVERY_S:
+            last = time.monotonic()
+            # Each task on its own, so one failing does not skip the other.
+            try:
+                removed = await asyncio.to_thread(db.cleanup, conn, cfg.retention_days, cfg.keep_usage)
+                if any(removed.values()):
+                    logger.info("retention cleanup: %s", removed)
+            except Exception:
+                logger.exception("retention cleanup failed")
+            try:
+                done = await asyncio.to_thread(estimates.refresh_if_due, conn, cfg)
+                if done:
+                    logger.info("usage estimates refreshed: %s", done)
+            except Exception:
+                logger.exception("usage estimates refresh failed")
+            try:
+                cleared = await asyncio.to_thread(orders.clear_old_ips, conn)
+                if cleared:
+                    logger.info("cleared the IP of %d orders older than 30 days", cleared)
+            except Exception:
+                logger.exception("clearing old order IPs failed")
+        if gw_db is not None and cfg.chatbots.enabled:
+            await _recrawl_due(gw_db)
+        await asyncio.sleep(RECRAWL_CHECK_S)
+
+
+async def _recrawl_due(gw_db):
+    """Chatbots design: a bot that is on is crawled again each day, one at a time, each in its own try."""
+    from .chatbots import crawl
+    try:
+        ids = await gw_db.run(crawl.due, time.time())
+    except Exception:
+        logger.exception("listing the chatbots due for a recrawl failed")
+        return
+    for bot_id in ids:
         try:
-            removed = await asyncio.to_thread(db.cleanup, conn, cfg.retention_days, cfg.keep_usage)
-            if any(removed.values()):
-                logger.info("retention cleanup: %s", removed)
+            # Checked again right before: a crawl started from the dashboard meanwhile must not be duplicated.
+            if bot_id not in await gw_db.run(crawl.due, time.time()):
+                continue
+            r = await crawl.run(gw_db, bot_id)
+            logger.info("recrawled chatbot %d: %s", bot_id, r["status"])
         except Exception:
-            logger.exception("retention cleanup failed")
-        try:
-            done = await asyncio.to_thread(estimates.refresh_if_due, conn, cfg)
-            if done:
-                logger.info("usage estimates refreshed: %s", done)
-        except Exception:
-            logger.exception("usage estimates refresh failed")
-        try:
-            cleared = await asyncio.to_thread(orders.clear_old_ips, conn)
-            if cleared:
-                logger.info("cleared the IP of %d orders older than 30 days", cleared)
-        except Exception:
-            logger.exception("clearing old order IPs failed")
-        await asyncio.sleep(6 * 3600)
+            logger.exception("recrawling chatbot %d failed", bot_id)
 
 
 RECONCILE_EVERY_S = 300

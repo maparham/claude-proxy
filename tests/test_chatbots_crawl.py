@@ -46,7 +46,7 @@ def page(text, lang="en"):
 
 
 def mkbot(conn, origins=(ORIGIN,), active=None, enabled=1):
-    uid, _ = dbm.create_user(conn, "u")
+    uid, _ = dbm.create_user(conn, f"u{conn.execute('SELECT COUNT(*) FROM users').fetchone()[0]}")
     now = int(time.time())
     return conn.execute(
         "INSERT INTO chatbots(user_id, public_id, name, site_url, origins_json, owner_token, enabled, active_crawl_id, "
@@ -232,3 +232,45 @@ async def test_new_crawl_marks_stale_running_ones_interrupted(db):
     rows = {r["id"]: (r["status"], r["reason"], r["ended_at"]) for r in conn.execute("SELECT * FROM chatbot_crawls")}
     assert rows[stale] == ("failed", "interrupted", 10_000)
     assert rows[recent] == ("running", None, None)   # under an hour old: maybe still at work elsewhere
+
+
+def test_due_picks_stale_on_bots(db):
+    _, conn = db
+    now = 1_000_000.0
+
+    def crawl_at(bot, age_h, status="ok"):
+        conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?,?,?)",
+                     (bot, int(now - age_h * 3600), status))
+
+    def bot(n, enabled=1):
+        b = mkbot(conn, enabled=enabled)
+        conn.execute("UPDATE chatbots SET public_id=? WHERE id=?", (f"pub{n}", b))
+        return b
+
+    stale, fresh, off, running, crashed, never = (bot(i, e) for i, e in enumerate((1, 1, 0, 1, 1, 1)))
+    crawl_at(stale, 25)
+    crawl_at(fresh, 23)
+    crawl_at(off, 25)
+    crawl_at(running, 25)
+    crawl_at(running, 0.5, "running")      # a crawl in flight: not due
+    crawl_at(crashed, 25)
+    crawl_at(crashed, 2, "running")        # a crash left it running, past STALE_S: blocks nothing, counts as no crawl
+    assert crawl.due(conn, now) == sorted([stale, crashed, never])
+
+
+async def test_recrawl_due_runs_each_bot_and_skips_one_claimed_meanwhile(db, monkeypatch):
+    from claude_proxy import cli
+    _, conn = db
+    a = mkbot(conn)
+    conn.execute("UPDATE chatbots SET public_id='pubb' WHERE id=?", (a,))
+    b = mkbot(conn)
+    ran = []
+
+    async def fake_run(gw_db, bot_id, **kw):
+        ran.append(bot_id)
+        # the dashboard starts a crawl of the other bot while this one runs
+        conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?,?,'running')", (b, int(time.time())))
+        return {"status": "ok"}
+    monkeypatch.setattr(crawl, "run", fake_run)
+    await cli._recrawl_due(Pool(conn))
+    assert ran == [a]
