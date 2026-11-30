@@ -138,7 +138,8 @@ class LoginLimiter:
 
 
 class SecurityHeaders(BaseHTTPMiddleware):
-    def __init__(self, app, clerk_host: str | None = None, turnstile: bool = False, clerk_proxied: bool = False):
+    def __init__(self, app, clerk_host: str | None = None, turnstile: bool = False, clerk_proxied: bool = False,
+                 chatbot_host: str | None = None):
         super().__init__(app)
         # Proxied (design 2026-11-14-iran-hosting), Clerk's scripts and API come from this dashboard ('self'); its
         # bot check and avatar images still come from Cloudflare and img.clerk.com.
@@ -148,10 +149,12 @@ class SecurityHeaders(BaseHTTPMiddleware):
         # from www.zarinpal.com that loads cdn.zarinpal.com's, which writes in its image.
         clerk = f" https://{clerk_host}" if clerk_host and not clerk_proxied else ""
         bot = " https://challenges.cloudflare.com" if clerk_host or turnstile else ""
+        # The Chatbots tab's "Try it" frames a bot's real panel from the chat app's host (site chatbots design, 4.8).
+        frames = bot + (f" {chatbot_host}" if chatbot_host else "")
         self.csp = (f"default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/echarts@5.6.0/ https://www.zarinpal.com https://cdn.zarinpal.com{clerk}{bot}; "
                     f"style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://trustseal.enamad.ir https://zarinpal.com https://*.zarinpal.com{clerk}{' https://img.clerk.com' if clerk_host else ''}; "
                     "font-src 'self' https://fonts.gstatic.com; "
-                    f"connect-src 'self'{clerk}; frame-src{bot or ' ' + repr('none')}; worker-src 'self' blob:; "
+                    f"connect-src 'self'{clerk}; frame-src{frames or ' ' + repr('none')}; worker-src 'self' blob:; "
                     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
     async def dispatch(self, request, call_next):
@@ -227,7 +230,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
             elif cfg.signup.clerk_proxy_url:
                 logger.error("Clerk's proxy is off: [signup] clerk_proxy_url needs CLERK_SECRET_KEY; the browser talks to Clerk directly.")
     app.add_middleware(SecurityHeaders, clerk_host=verifier.fapi if verifier else None, clerk_proxied=proxied,
-                       turnstile=cfg.tickets.enabled and cfg.tickets.turnstile_on())
+                       turnstile=cfg.tickets.enabled and cfg.tickets.turnstile_on(), chatbot_host=chatbot_origin(cfg))
     hook = urlsplit(cfg.telegram.webhook_url) if cfg.telegram and cfg.telegram.webhook_url else None
     if hook and hook.hostname != urlsplit(cfg.listener.dashboard_url).hostname:
         app.add_middleware(HookHost, host=hook.hostname, path=hook.path)
@@ -1223,6 +1226,8 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
     app.state.chatbot_crawls = crawls
     verified_at: dict[int, float] = {}   # bot id -> when its origins were last checked here (VERIFY_COOLDOWN_S)
 
+    BOT_NEEDS_PASS = "Chatbots run on a pass; get a pass to set one up."
+
     def need_chatbots():
         if not cfg.chatbots.enabled:
             fail(404, "Chatbots are not enabled on this gateway.")
@@ -1233,9 +1238,12 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         not_a_computer(user, bots=True)
         # Bots answer on their owner's pass (4.1): only a pass account makes, changes, checks, crawls or turns one on.
         # Deleting stays open, so a former pass holder can still remove a bot.
-        if pass_needed and not (cfg.tickets.enabled and tickets.is_gated(conn, user["id"])):
-            fail(403, "Chatbots run on a pass; get a pass to set one up.")
+        if pass_needed and not has_pass(user):
+            fail(403, BOT_NEEDS_PASS)
         return user
+
+    def has_pass(user) -> bool:
+        return cfg.tickets.enabled and tickets.is_gated(conn, user["id"])
 
     def reader(request: Request):
         user = principal(request)
@@ -1310,7 +1318,8 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         user = reader(request)
         now = time.time()
         return {"bots": [bot_view(b, now) for b in cb_store.for_user(conn, user["id"])],
-                "public_url": cfg.chatbots.public_url.rstrip("/"), "max": MAX_BOTS, "default_model": cfg.chatbots.default_model}
+                "public_url": cfg.chatbots.public_url.rstrip("/"), "max": MAX_BOTS, "default_model": cfg.chatbots.default_model,
+                "has_pass": has_pass(user)}
 
     @app.post("/api/me/chatbots")
     async def me_chatbot_add(request: Request):
@@ -1334,9 +1343,12 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
 
     @app.post("/api/me/chatbots/{bot_id}/enabled")
     async def me_chatbot_enabled(request: Request, bot_id: int):
-        user = writer(request)
+        user = writer(request, pass_needed=False)
+        on = body_on(await _json(request))
+        if on and not has_pass(user):   # turning one off never needs a pass, as deleting it doesn't
+            fail(403, BOT_NEEDS_PASS)
         own_bot(user, bot_id)
-        bot = cb_store.set_enabled(conn, bot_id, user["id"], body_on(await _json(request)))
+        bot = cb_store.set_enabled(conn, bot_id, user["id"], on)
         return {"ok": True, "bot": bot_view(bot, time.time())}
 
     @app.post("/api/me/chatbots/{bot_id}/verify")
@@ -2671,6 +2683,12 @@ CHATBOT_PRIVACY = {
            "مثلاً درباره‌ی سیاست، ممکن است نظرهای شما را نشان دهد."),
 }
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def chatbot_origin(cfg) -> str | None:
+    """The chat app's origin (scheme://host[:port]) while chatbots are on, else None."""
+    p = urlsplit(cfg.chatbots.public_url) if cfg.chatbots.enabled and cfg.chatbots.public_url else None
+    return f"{p.scheme}://{p.netloc}" if p and p.scheme and p.netloc else None
 
 
 def chatbot_privacy(bot: dict, public_url: str, lang: str) -> str:

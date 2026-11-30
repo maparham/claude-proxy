@@ -176,7 +176,8 @@ let pageStale = false;
 const TIPS = Object.fromEntries(["login_key", "requests", "weighted", "raw", "cost", "active_users", "burn_rate", "quota", "bucket:5h", "bucket:7d", "share", "unattributed", "stale", "exhaustion", "served", "share_col", "passes_col", "limits_col", "gclaude_version", "key_prefix", "act_limits", "act_passes", "act_grant", "act_rename", "act_upgrade", "act_rotate", "act_routes_key", "act_routes_key_remove", "act_disable", "act_enable", "act_revoke", "act_delete", "role", "scope", "kind", "unit", "value", "split:provider", "metric:weighted", "metric:raw", "metric:cost_usd", "metric:requests", "reported", "provider_sub", "provider_own", "cache_ratio", "recent_requests", "session", "sess_user", "sess_started", "sess_duration", "sess_requests", "sess_weighted", "sess_cost", "sess_models", "sess_prompts", "act_ungate", "act_ungate_paused", "act_ticket_cancel", "act_ticket_bonus", "capacity_sold", "capacity_util", "seg_used", "seg_reserved", "week_col", "seg_margin", "seg_free", "seg_headroom", "sold_out_vs_queued", "rate", "source:all", "source:cli", "source:apps", "pay_mode", "mail_server", "pr_tier", "pr_size", "pr_size_5h", "pr_recommended",
   "act_trial", "trial_enabled", "trial_duration", "trial_valid", "trial_tier", "trial_size", "trial_size_5h", "trial_cap", "trial_follow_pct", "trial_follow_days",
   "ref_enabled", "ref_friend_pct", "ref_unit_pct", "ref_max_held", "ref_max_per_month", "ref_unit_days", "ref_approval", "ref_account_cost_usd", "ref_fee_pct",
-  "acct_plan", "acct_selling", "acct_passes", "acct_users", "plan_factors", "user_account", "grant_account", "act_ticket_move"].map((k) => [k, t(`tip.${k}`)]));
+  "acct_plan", "acct_selling", "acct_passes", "acct_users", "plan_factors", "user_account", "grant_account", "act_ticket_move",
+  "cb_pages_tokens", "cb_today", "cb_use", "cb_refusal", "cb_site_url", "cb_origins", "cb_instructions", "cb_model", "cb_cap_pct", "cb_daily_cap", "cb_ownership", "cb_content", "cb_privacy", "cb_try", "cb_transcripts"].map((k) => [k, t(`tip.${k}`)]));
 const KIND_TIPS = Object.fromEntries(["requests_minute", "tokens_minute", "tokens_5h", "requests_daily", "tokens_daily", "tokens_weekly", "requests_monthly", "tokens_monthly", "cost_daily", "cost_monthly", "cost_total", "share_5h", "share_7d", "allowed_models"].map((k) => [k, t(`kind.${k}`)]));
 const KIND_NOTE = { window: t("kindnote.window"), share: t("kindnote.share") };
 const UNIT_TIPS = Object.fromEntries(["count", "weighted", "raw", "usd", "pct", "list"].map((k) => [k, t(`unit.${k}`)]));
@@ -527,6 +528,7 @@ const VIEWS = {
   pricing: { render: renderPricing, admin: true, feature: "tickets" },
   referrals: { render: renderReferrals, admin: true, feature: "tickets" },
   api: { render: renderApi, feature: "tickets" },
+  chatbots: { render: renderChatbots, feature: "chatbots" },   // #chatbots/<id> one bot, #chatbots/new a new one
   authorize: { render: renderAuthorize, hidden: true },   // #authorize/<code>, opened by gclaude or claude-gateway on
   quota: { render: renderQuota, admin: true },
   accounts: { render: renderAccounts, admin: true },
@@ -535,8 +537,8 @@ const VIEWS = {
   user: { render: renderUser, admin: true, hidden: true, parent: "users" },   // #user/<id>, opened from Users & limits
 };
 const isAdmin = () => S.user && S.user.role === "admin";
-// A view's feature is "tickets": on while the [tickets] section is.
-const featureOn = (v) => !v.feature || S.tickets?.enabled;
+// A view's feature is "tickets", on while the [tickets] section is, or "chatbots", while [chatbots] is.
+const featureOn = (v) => !v.feature || (v.feature === "chatbots" ? S.chatbots?.enabled : S.tickets?.enabled);
 
 function renderTabs() {
   const tabs = Object.entries(VIEWS).filter(([, v]) => !v.hidden && (!v.admin || isAdmin()) && featureOn(v));
@@ -2566,6 +2568,289 @@ function wirePassKeys(main, user) {
   }));
 }
 
+// ---------- site chatbots (design 2026-11-29, 4.1, 4.7, 4.8): a chat box for the user's own site, on their pass ----------
+
+// A bot's refusals as the owner reads them (4.4); a code not listed here shows as it is.
+const CB_REFUSALS = {
+  off: t("cb.r_off"), unverified: t("cb.r_unverified"), daily: t("cb.r_daily"), cap_5h: t("cb.r_cap_5h"), cap_7d: t("cb.r_cap_7d"),
+  chatbot_inflight: t("cb.r_inflight"), chatbot_rpm: t("cb.r_rpm"), pass_key_no_pass: t("cb.r_no_pass"), no_pass: t("cb.r_no_pass"),
+  no_key: t("cb.r_no_key"), conversation_full: t("cb.r_conversation_full"), minute: t("cb.r_minute"), day: t("cb.r_day"), upstream_error: t("cb.r_upstream"),
+};
+const CB_CRAWL = { running: t("cb.c_running"), ok: t("cb.c_ok"), over_cap: t("cb.c_over_cap"), too_many_failed: t("cb.c_too_many_failed"), unverified: t("cb.c_unverified"), failed: t("cb.c_failed") };
+// Why one page could not be read (chatbots.fetch's reasons).
+const CB_FETCH = {
+  not_https: t("cb.f_not_https"), blocked_address: t("cb.f_blocked_address"), dns: t("cb.f_dns"), connect: t("cb.f_connect"), too_large: t("cb.f_too_large"),
+  timeout: t("cb.f_timeout"), bad_type: t("cb.f_bad_type"), status: t("cb.f_status"), too_many_redirects: t("cb.f_too_many_redirects"), off_origin: t("cb.f_off_origin"),
+};
+const cbRefusal = (code) => (code ? esc(CB_REFUSALS[code] || code) : "—");
+const cbRefusalAt = (b) => (b.last_refusal ? `${cbRefusal(b.last_refusal)} <span class="muted nowrap">${fmtAgo(b.last_refusal_at)}</span>` : "—");
+// A crawl's reason (chatbots.crawl writes English), in the page's language.
+function cbReason(r) {
+  if (!r) return "";
+  let m;
+  if ((m = /^(\d+) tokens, cap (\d+)$/.exec(r))) return t("cb.reason_over_cap", { n: nfFull.format(+m[1]), cap: nfFull.format(+m[2]) });
+  if ((m = /^(\d+) of (\d+) pages failed$/.exec(r))) return t("cb.reason_failed_pages", { n: nfFull.format(+m[1]), of: nfFull.format(+m[2]) });
+  if ((m = /^not verified: (.+)$/.exec(r))) return t("cb.reason_unverified", { origins: bdi(m[1]) });
+  if ((m = /^crawl error: (.+)$/.exec(r))) return t("cb.reason_error", { what: bdi(m[1]) });
+  return { "no origins": t("cb.reason_no_origins"), "no sitemap found": t("cb.reason_no_sitemap"), interrupted: t("cb.reason_interrupted") }[r] || esc(r);
+}
+const cbState = (b) => (b.enabled ? `<span class="badge state-active">${t("cb.on")}</span>` : `<span class="badge">${t("cb.off")}</span>`);
+const cbSite = (b) => `<bdi class="nowrap">${esc(b.site_url.replace(/^https:\/\//, "").replace(/\/$/, ""))}</bdi>`;
+const cbUse = (pct, cap) => `${pct == null ? "—" : fmtPct(pct, 1)} <span class="muted">/ ${fmtPct(cap)}</span>`;
+const cbActive = (b) => (b.active_crawl ? `${nfFull.format(b.active_crawl.pages_ok)} / ${fmtNum(b.active_crawl.tokens)}` : "—");
+const cbCopy = (text) => `<div class="copy-row inset"><button class="btn small copy" type="button" data-copy="${esc(text)}">${copyLabel(false)}</button><code class="key" dir="ltr">${esc(text)}</code></div>`;
+// checks: bot id -> this page's last Check, per origin; privacy: the paragraphs fetched; hasPass: from /api/me/chatbots.
+const CB = { checks: {}, poll: 0, privacy: {}, privacyLang: null, hasPass: false };
+
+// #chatbots: the user's bots; #chatbots/<id> one bot; #chatbots/new the form for a new one.
+async function renderChatbots(main) {
+  clearTimeout(CB.poll);
+  const m = /^chatbots\/(\d+|new)$/.exec(location.hash.slice(1));
+  const r = await api("/api/me/chatbots");
+  if (!m) return cbList(main, r);
+  if (m[1] === "new") return cbNew(main, r);
+  const bot = r.bots.find((b) => b.id === +m[1]);
+  if (!bot) { main.innerHTML = `<section class="view"><p class="crumb"><a href="#chatbots">${t("cb.back")}</a></p><p class="muted">${t("cb.gone")}</p></section>`; return; }
+  return cbPage(main, r, bot);
+}
+// No pass account: what a bot needs, and where passes are.
+const cbNoPass = (r) => (r.has_pass ? "" : `<div class="banner important"><span class="icon">!</span><span>${t("cb.no_pass")} <a href="#pricing">${t("cb.see_passes")}</a></span></div>`);
+
+function cbList(main, r) {
+  const full = r.bots.length >= r.max;
+  const rows = r.bots.map((b) => `<tr><td><a class="user-link" href="#chatbots/${b.id}">${bdi(b.name)}</a></td><td>${cbSite(b)}</td><td>${cbState(b)}</td>
+    <td class="r num">${cbActive(b)}</td><td class="r num">${nfFull.format(b.messages_today)} <span class="muted">/ ${nfFull.format(b.daily_cap)}</span></td>
+    <td class="r num nowrap">${cbUse(b.pass_use.pct_5h, b.cap_pct)}</td><td class="r num nowrap">${cbUse(b.pass_use.pct_7d, b.cap_pct)}</td><td>${cbRefusalAt(b)}</td></tr>`).join("");
+  main.innerHTML = `<section class="view"><h2>${t("tab.chatbots")}</h2><p class="lede">${t("cb.lede")}</p>${cbNoPass(r)}
+    <div class="card table-wrap"><h3>${t("cb.your_bots")} <span class="badge">${nfFull.format(r.bots.length)} / ${nfFull.format(r.max)}</span></h3>
+    ${r.bots.length ? `<table class="data"><thead><tr><th>${t("cb.name")}</th><th>${t("cb.site")}</th><th>${t("cb.state")}</th><th class="r">${t("cb.pages_tokens")}${tipI("cb_pages_tokens")}</th>
+      <th class="r">${t("cb.today")}${tipI("cb_today")}</th><th class="r">${t("cb.use_5h")}${tipI("cb_use")}</th><th class="r">${t("cb.use_7d")}${tipI("cb_use")}</th><th>${t("cb.last_refusal")}${tipI("cb_refusal")}</th></tr></thead>
+      <tbody>${rows}</tbody></table>` : `<p class="muted">${t("cb.none")}</p>`}
+    <p><button class="btn primary" type="button" id="cb-new"${full || !r.has_pass ? " disabled" : ""}>${t("cb.new")}</button>
+    ${full ? `<span class="muted">${t("cb.max", { n: nfFull.format(r.max) })}</span>` : ""}</p></div></section>`;
+  $("#cb-new", main).onclick = () => (location.hash = "chatbots/new");
+}
+
+// The bot's settings (4.1); with no bot, the form for a new one. The time zone is this browser's, sent on every save.
+function cbForm(bot, r) {
+  const v = bot || { name: "", site_url: "", origins: [], greeting: "", instructions: "", color: "", model: "", cap_pct: 30, daily_cap: 300 };
+  return `<form id="f-cb" class="form-grid">
+    <label>${t("cb.name")}<input name="name" dir="auto" required maxlength="64" value="${esc(v.name)}" placeholder="${esc(t("cb.name_eg"))}"></label>
+    <label><span>${tipT(t("cb.site_url"), "cb_site_url")}</span><input name="site_url" type="url" required dir="ltr" value="${esc(v.site_url)}" placeholder="https://example.com/"></label>
+    <label class="wide"><span>${tipT(t("cb.origins"), "cb_origins")}</span><textarea name="origins" rows="2" dir="ltr" placeholder="${esc(t("cb.origins_ph"))}">${esc(v.origins.join("\n"))}</textarea></label>
+    <label class="wide">${t("cb.greeting")}<input name="greeting" dir="auto" maxlength="300" value="${esc(v.greeting)}" placeholder="${esc(t("cb.greeting_eg"))}"></label>
+    <label class="wide"><span>${tipT(t("cb.instructions"), "cb_instructions")}</span><textarea name="instructions" dir="auto" rows="3" maxlength="2000">${esc(v.instructions)}</textarea></label>
+    <label>${t("cb.color")}<input name="color" type="color" value="${esc(v.color || "#1f2937")}"></label>
+    <label><span>${tipT(t("cb.model"), "cb_model")}</span><input name="model" dir="ltr" value="${esc(v.model)}" placeholder="${esc(r.default_model)}"></label>
+    <label><span>${tipT(t("cb.cap_pct"), "cb_cap_pct")}</span><input name="cap_pct" type="number" min="5" max="100" step="1" required value="${esc(v.cap_pct)}"></label>
+    <label><span>${tipT(t("cb.daily_cap"), "cb_daily_cap")}</span><input name="daily_cap" type="number" min="1" max="10000" step="1" required value="${esc(v.daily_cap)}"></label>
+    <button class="btn primary" type="submit"${r.has_pass ? "" : " disabled"}>${bot ? t("app.save") : t("cb.create")}</button></form><div class="error" id="cb-err"></div>`;
+}
+function cbFields(f) {
+  const origins = f.origins.value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  return { name: f.name.value, site_url: f.site_url.value.trim(), origins, greeting: f.greeting.value, instructions: f.instructions.value,
+    color: f.color.value, model: f.model.value.trim(), cap_pct: +f.cap_pct.value, daily_cap: +f.daily_cap.value,
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" };
+}
+
+function cbNew(main, r) {
+  main.innerHTML = `<section class="view"><p class="crumb"><a href="#chatbots">${t("cb.back")}</a></p><h2>${t("cb.new")}</h2>
+    <p class="lede">${t("cb.new_lede")}</p>${cbNoPass(r)}
+    ${r.bots.length >= r.max ? `<p class="muted">${t("cb.max", { n: nfFull.format(r.max) })}</p>` : `<div class="card">${cbForm(null, r)}</div>`}</section>`;
+  const f = $("#f-cb", main);
+  if (!f) return;
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const res = await apiPost("/api/me/chatbots", cbFields(f), $("#cb-err", main), e.submitter);
+    if (res) location.hash = `chatbots/${res.bot.id}`;
+  };
+}
+
+const cbHead = (bot) => `<div id="cb-head"><div class="controls"><h2 style="margin:0">${bdi(bot.name)} ${cbState(bot)}</h2><span class="spacer"></span>
+  <button class="btn${bot.enabled ? "" : " primary"}" type="button" id="cb-toggle"${bot.enabled || CB.hasPass ? "" : " disabled"}>${bot.enabled ? t("cb.turn_off") : t("cb.turn_on")}</button>
+  <button class="btn danger" type="button" id="cb-delete">${t("cb.delete")}</button></div>
+  <p class="lede">${cbSite(bot)} · ${t("cb.today")}: ${nfFull.format(bot.messages_today)} / ${nfFull.format(bot.daily_cap)} · ${t("cb.last_refusal")}: ${cbRefusalAt(bot)}</p></div>`;
+
+// Ownership (4.1): the token on the site's page or in its well-known file, then Check; every allowed origin must pass.
+function cbOwnCard(bot) {
+  const last = CB.checks[bot.id];
+  const rows = bot.origins.map((o) => {
+    const ok = bot.verified.includes(o), checked = last && last.find((x) => x.origin === o);
+    const state = ok ? `<span class="good">${t("cb.verified")}</span>` : checked ? `<span class="critical">${t("cb.not_found")}</span>` : `<span class="muted">${t("cb.not_checked")}</span>`;
+    return `<tr><td><bdi>${esc(o)}</bdi></td><td>${state}</td><td><span dir="ltr"><code>${esc(o)}/.well-known/rahkar-chatbot.txt</code></span></td></tr>`;
+  }).join("");
+  return `<div class="card" id="cb-own" style="margin-top:16px"><h3>${t("cb.ownership")}${tipI("cb_ownership")}</h3><p class="sub">${t("cb.own_lede")}</p>
+    <h4>${t("cb.own_meta")}</h4>${cbCopy(`<meta name="rahkar-chatbot" content="${bot.owner_token}">`)}
+    <h4>${t("cb.own_file")}</h4><p class="sub">${t("cb.own_file_how", { path: `<code dir="ltr">/.well-known/rahkar-chatbot.txt</code>` })}</p>${cbCopy(bot.owner_token)}
+    <div class="table-wrap"><table class="data"><thead><tr><th>${t("cb.origin")}</th><th>${t("cb.state")}</th><th>${t("cb.own_file")}</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p><button class="btn primary" type="button" id="cb-check">${t("cb.check")}</button> <span class="error" id="cb-check-err"></span></p></div>`;
+}
+
+// Content (4.2): the latest crawl and the active set the bot answers from, then the latest crawl's pages.
+function cbContentCard(bot, pg) {
+  // The pages shown: the latest crawl's once it has some (a set not used lists why its pages failed), else the active set's.
+  const a = bot.active_crawl, l = bot.latest_crawl, set = pg.latest && pg.latest.pages.length ? pg.latest : pg.active;
+  const crawlLine = (c) => `${fmtDate(c.ended_at || c.started_at)} · ${plural("cb.n_pages", c.pages_ok, { n: nfFull.format(c.pages_ok) })} · ${t("cb.n_tokens", { n: nfFull.format(c.tokens) })}`;
+  const latest = l && (!a || l.id !== a.id) ? `<p><b>${t("cb.latest")}</b> ${l.status === "running" || bot.crawling ? t("cb.c_running") : `<span class="${l.status === "ok" ? "good" : "critical"}">${esc(CB_CRAWL[l.status] || l.status)}</span>`}
+    ${l.reason ? `<span class="muted">— ${cbReason(l.reason)}</span>` : ""}${l.status !== "running" ? ` <span class="muted nowrap">${fmtDate(l.ended_at || l.started_at)}</span>` : ""}
+    ${a && l.status !== "running" && l.status !== "ok" ? `<br><span class="muted">${t("cb.kept_last_good")}</span>` : ""}</p>` : "";
+  const rows = (set ? set.pages : []).map((p) => `<tr><td><a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer"><bdi>${esc(p.url)}</bdi></a></td><td>${p.error ? "" : bdi(p.title || "")}</td>
+    <td>${p.error ? "" : esc(p.lang || "")}</td><td class="r num">${p.error ? "" : nfFull.format(p.tokens)}</td><td>${p.error ? `<span class="critical">${esc(CB_FETCH[p.error] || p.error)}</span>` : ""}</td></tr>`);
+  return `<div class="card table-wrap" id="cb-content" style="margin-top:16px"><h3>${t("cb.content")}${tipI("cb_content")}</h3><p class="sub">${t("cb.content_lede")}</p>
+    <p><b>${t("cb.active")}</b> ${a ? crawlLine(a) : `<span class="muted">${t("cb.no_active")}</span>`}</p>
+    ${a ? `<div style="max-width:420px">${meter(100 * a.tokens / pg.cap)}</div><p class="sub">${t("cb.of_cap", { n: nfFull.format(a.tokens), cap: nfFull.format(pg.cap) })}</p>` : ""}
+    ${latest}
+    <p><button class="btn primary" type="button" id="cb-refresh"${bot.crawling ? " disabled" : ""}>${bot.crawling ? t("cb.reading") : t("cb.refresh")}</button> <span class="error" id="cb-refresh-err"></span></p>
+    ${rows.length ? `<h4>${set && pg.active && set.crawl.id !== pg.active.crawl.id ? t("cb.pages_latest") : t("cb.pages")}</h4><table class="data"><thead><tr><th>${t("cb.url")}</th><th>${t("cb.title")}</th><th>${t("cb.lang")}</th><th class="r">${t("cb.tokens")}</th><th>${t("cb.error")}</th></tr></thead>
+      <tbody>${foldRows(rows)}</tbody></table>${moreButton(rows.length)}` : ""}</div>`;
+}
+
+// Install (4.6, 4.7): the snippet, and a paragraph for the site's privacy page in English, German or Persian.
+function cbInstallCard(bot) {
+  const lang = CB.privacyLang || (LANG === "fa" ? "fa" : "en");
+  return `<div class="card" id="cb-install" style="margin-top:16px"><h3>${t("cb.install")}</h3><p class="sub">${t("cb.install_lede")}</p>${cbCopy(bot.snippet)}
+    <h4>${t("cb.privacy")}${tipI("cb_privacy")}</h4><p class="sub">${t("cb.privacy_lede")}</p>
+    <span class="seg" role="group" style="margin-bottom:8px">${[["en", t("cb.lang_en")], ["de", t("cb.lang_de")], ["fa", t("cb.lang_fa")]].map(([k, label]) =>
+      `<button type="button" data-cb-plang="${k}" aria-pressed="${k === lang}">${label}</button>`).join("")}</span>
+    <div id="cb-privacy"><p class="muted">${t("app.loading")}</p></div></div>`;
+}
+
+// Try it (4.8): the bot's real panel, framed by this dashboard (counted like any visitor).
+const cbTryCard = (bot, r) => `<div class="card" id="cb-try" style="margin-top:16px"><h3>${t("cb.try")}${tipI("cb_try")}</h3><p class="sub">${t(bot.enabled ? "cb.try_lede" : "cb.try_off")}</p>
+  ${r.public_url ? `<iframe class="cb-try" title="${esc(t("cb.try"))}" src="${esc(`${r.public_url}/w/${encodeURIComponent(bot.public_id)}/panel?lang=${LANG === "fa" ? "fa" : "en"}`)}"></iframe>` : `<p class="muted">${t("cb.no_public_url")}</p>`}</div>`;
+
+// Transcripts (4.7): conversations of the last 30 days, by day; one opens in a dialog. `base` is the owner's or the admin's path.
+function cbConvoList(list) {
+  if (!list.length) return `<p class="muted">${t("cb.no_convos")}</p>`;
+  const day = (s) => new Date(s * 1000).toLocaleDateString(LOC, { weekday: "short", year: "numeric", month: "short", day: "numeric" });
+  const days = [];
+  list.forEach((c) => { const d = day(c.last_at); if (!days.length || days[days.length - 1][0] !== d) days.push([d, []]); days[days.length - 1][1].push(c); });
+  return days.map(([d, cs]) => `<h4>${esc(d)} <span class="badge">${nfFull.format(cs.length)}</span></h4><table class="data"><tbody>
+    ${cs.map((c) => `<tr class="clickable" data-cbconv="${esc(c.id)}" tabindex="0"><td class="nowrap">${new Date(c.last_at * 1000).toLocaleTimeString(LOC, { hour: "2-digit", minute: "2-digit" })}</td>
+      <td>${c.page_url ? `<bdi>${esc(c.page_url)}</bdi>` : "—"}</td><td class="r nowrap">${plural("cb.n_messages", c.messages, { n: nfFull.format(c.messages) })}</td></tr>`).join("")}</tbody></table>`).join("");
+}
+async function cbOpenConvo(base, cid, back) {
+  let r;
+  try { r = await api(`${base}/transcripts/${encodeURIComponent(cid)}`); } catch (e) { alertInline(e.message); return; }
+  const d = openDialog(`<h3>${t("cb.convo")}</h3><p class="sub">${fmtDate(r.conversation.started_at)}${r.conversation.page_url ? ` · <bdi>${esc(r.conversation.page_url)}</bdi>` : ""}</p>
+    <div class="convo">${r.messages.map((m) => `<div class="turn"><div class="turn-role">${m.role === "user" ? t("cb.visitor") : t("cb.bot")} · ${fmtTime(m.at)}</div><pre dir="auto">${esc(m.text)}</pre>${m.cut ? `<p class="muted">${t("cb.cut")}</p>` : ""}</div>`).join("") || `<p class="muted">${t("cb.no_messages")}</p>`}</div>
+    <p>${back ? `<button class="btn" type="button" id="cb-convo-back">${t("cb.back_list")}</button> ` : ""}<button class="btn primary" data-close>${t("app.done")}</button></p>`);
+  d.classList.add("wide");
+  d.addEventListener("close", () => d.classList.remove("wide"), { once: true });
+  if (back) $("#cb-convo-back", d).onclick = back;
+}
+function wireConvos(root, base, back) {
+  root.querySelectorAll("[data-cbconv]").forEach((tr) => {
+    tr.onclick = () => cbOpenConvo(base, tr.dataset.cbconv, back);
+    tr.onkeydown = (e) => { if (e.key === "Enter") tr.onclick(); };
+  });
+}
+const cbTranscriptsCard = (tr) => `<div class="card table-wrap" id="cb-transcripts" style="margin-top:16px"><h3>${t("cb.transcripts")}${tipI("cb_transcripts")}</h3>
+  <p class="sub">${t("cb.transcripts_lede", { n: nfFull.format(tr.days) })}</p>${cbConvoList(tr.conversations)}</div>`;
+
+async function cbPage(main, r, bot) {
+  const base = `/api/me/chatbots/${bot.id}`;
+  CB.hasPass = r.has_pass;
+  const [pg, tr] = await Promise.all([api(`${base}/pages`), api(`${base}/transcripts`)]);
+  main.innerHTML = `<section class="view"><p class="crumb"><a href="#chatbots">${t("cb.back")}</a></p>${cbHead(bot)}${cbNoPass(r)}
+    <div class="card"><h3>${t("cb.settings")}</h3>${cbForm(bot, r)}</div>
+    ${cbOwnCard(bot)}${cbContentCard(bot, pg)}${cbInstallCard(bot)}${cbTryCard(bot, r)}${cbTranscriptsCard(tr)}</section>`;
+  wireCbPage(main, bot);
+  cbPrivacy(main, bot, CB.privacyLang || (LANG === "fa" ? "fa" : "en"));
+  if (bot.crawling) cbWatch(main, bot.id);
+}
+// Wired again after a part is redrawn: every handler is assigned, never added, so twice is the same as once.
+function wireCbPage(main, bot) {
+  const base = `/api/me/chatbots/${bot.id}`;
+  $("#f-cb", main).onsubmit = async (e) => {
+    e.preventDefault();
+    if (await apiPost(base, cbFields(e.target), $("#cb-err", main), e.submitter)) render();
+  };
+  $("#cb-toggle", main).onclick = async (e) => {
+    if (await apiPost(`${base}/enabled`, { on: !bot.enabled }, null, e.currentTarget)) render();
+  };
+  $("#cb-delete", main).onclick = async (e) => {
+    if (!confirmInline(t("cb.delete_confirm", { name: iso(bot.name) }))) return;
+    if (await apiPost(`${base}/delete`, {}, null, e.currentTarget)) location.hash = "chatbots";
+  };
+  $("#cb-check", main).onclick = async (e) => {
+    const err = $("#cb-check-err", main);
+    err.textContent = "";
+    const res = await apiPost(`${base}/verify`, {}, err, e.currentTarget);
+    if (!res) return;
+    CB.checks[bot.id] = res.origins;
+    cbRedraw(main, res.bot);
+  };
+  $("#cb-refresh", main).onclick = async (e) => {
+    const b = e.currentTarget;
+    if (!(await apiPost(`${base}/refresh`, {}, $("#cb-refresh-err", main), b))) return;
+    b.disabled = true; b.textContent = t("cb.reading");
+    cbWatch(main, bot.id);
+  };
+  main.querySelectorAll("[data-cb-plang]").forEach((b) => (b.onclick = () => {
+    CB.privacyLang = b.dataset.cbPlang;
+    main.querySelectorAll("[data-cb-plang]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    cbPrivacy(main, bot, b.dataset.cbPlang);
+  }));
+  wireCopy(main);
+  wireMore(main);
+  wireConvos(main, base);
+}
+async function cbPrivacy(main, bot, lang) {
+  const key = `${bot.id}:${lang}`, box = $("#cb-privacy", main);
+  try { CB.privacy[key] ??= (await api(`/api/me/chatbots/${bot.id}/privacy?lang=${lang}`)).text; } catch (e) { box.innerHTML = `<p class="error">${esc(e.message)}</p>`; return; }
+  if (CB.privacyLang && CB.privacyLang !== lang) return;   // another language was picked meanwhile
+  box.innerHTML = `<div class="copy-row inset"><button class="btn small copy" type="button" data-copy="${esc(CB.privacy[key])}">${copyLabel(false)}</button><pre class="key" dir="${lang === "fa" ? "rtl" : "ltr"}">${esc(CB.privacy[key])}</pre></div>`;
+  wireCopy(box);
+}
+// The parts a check or a crawl changes, redrawn in place: the settings form keeps what is being typed.
+async function cbRedraw(main, bot) {
+  const pg = await api(`/api/me/chatbots/${bot.id}/pages`);
+  $("#cb-head", main).outerHTML = cbHead(bot);
+  $("#cb-own", main).outerHTML = cbOwnCard(bot);
+  $("#cb-content", main).outerHTML = cbContentCard(bot, pg);
+  wireCbPage(main, bot);
+}
+// While a crawl runs, look every few seconds; redraw once it is done. Leaving the bot's page stops it.
+function cbWatch(main, id) {
+  clearTimeout(CB.poll);
+  CB.poll = setTimeout(async () => {
+    if (S.tab !== "chatbots" || location.hash !== `#chatbots/${id}`) return;
+    let bot;
+    try { bot = (await api("/api/me/chatbots")).bots.find((b) => b.id === id); } catch { return; }
+    if (!bot) return;
+    if (bot.crawling) { cbWatch(main, id); return; }
+    try { await cbRedraw(main, bot); } catch { /* the next render shows it */ }
+  }, 4000);
+}
+
+// An admin's view of a user's bots, on the user page (4.8): turn off, delete, read transcripts.
+function adminBotsCard(bots) {
+  const rows = bots.map((b) => `<tr><td>${bdi(b.name)}</td><td>${cbSite(b)}</td><td>${cbState(b)}</td><td class="r num">${nfFull.format(b.messages_today)}</td><td>${cbRefusalAt(b)}</td>
+    <td><span class="row-actions">${b.enabled ? `<button class="btn small" data-cboff="${b.id}">${t("cb.turn_off")}</button>` : ""}<button class="btn small" data-cbtr="${b.id}">${t("cb.transcripts")}</button>
+    <button class="btn small danger" data-cbdel="${b.id}" data-name="${esc(b.name)}">${t("cb.delete")}</button></span></td></tr>`).join("");
+  return `<details class="card table-wrap fold" style="margin-top:16px"><summary><h3>${t("tab.chatbots")} <span class="badge">${nfFull.format(bots.length)}</span></h3></summary><p class="sub">${t("cb.admin_sub")}</p>
+    ${bots.length ? `<table class="data"><thead><tr><th>${t("cb.name")}</th><th>${t("cb.site")}</th><th>${t("cb.state")}</th><th class="r">${t("cb.today")}</th><th>${t("cb.last_refusal")}</th><th></th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<p class="muted">${t("cb.admin_none")}</p>`}</details>`;
+}
+function wireAdminBots(root) {
+  root.querySelectorAll("[data-cboff]").forEach((b) => (b.onclick = async () => {
+    if (await apiPost(`/api/admin/chatbots/${b.dataset.cboff}/enabled`, { on: false }, null, b)) render();
+  }));
+  root.querySelectorAll("[data-cbdel]").forEach((b) => (b.onclick = async () => {
+    if (!confirmInline(t("cb.delete_confirm_admin", { name: iso(b.dataset.name) }))) return;
+    if (await apiPost(`/api/admin/chatbots/${b.dataset.cbdel}/delete`, {}, null, b)) render();
+  }));
+  root.querySelectorAll("[data-cbtr]").forEach((b) => (b.onclick = async function list() {
+    const base = `/api/admin/chatbots/${b.dataset.cbtr}`;
+    let r;
+    try { r = await api(`${base}/transcripts`); } catch (e) { alertInline(e.message); return; }
+    const d = openDialog(`<h3>${t("cb.transcripts")}</h3><p class="sub">${t("cb.transcripts_lede", { n: nfFull.format(r.days) })}</p><div class="convo">${cbConvoList(r.conversations)}</div>
+      <p><button class="btn primary" data-close>${t("app.done")}</button></p>`);
+    wireConvos(d, base, list);
+  }));
+}
+
 function openDialog(html) {
   const d = $("#dialog");
   d.innerHTML = html;
@@ -2733,15 +3018,18 @@ function installSetup(install) {
       <p class="muted">${t("pc.windows_file_how")}</p>` : ""}
       ${install.windows ? `<p class="muted install-os">${t("pc.windows_ps_or")}</p>${copy(install.windows)}` : ""}</div>` : ""}`;
 }
+function wireCopy(root) {
+  root.querySelectorAll("[data-copy]").forEach((b) => (b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copy); b.innerHTML = b.classList.contains("copy") ? copyLabel(true) : t("key.copied"); } catch { /* clipboard blocked */ }
+  }));
+}
 function wireMachines(root) {
   root.querySelectorAll("[data-os-tab]").forEach((b) => (b.onclick = () => {
     S.osTab = b.dataset.osTab;
     root.querySelectorAll("[data-os-tab]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
     root.querySelectorAll("[data-os]").forEach((d) => (d.hidden = d.dataset.os !== b.dataset.osTab));
   }));
-  root.querySelectorAll("[data-copy]").forEach((b) => (b.onclick = async () => {
-    try { await navigator.clipboard.writeText(b.dataset.copy); b.innerHTML = b.classList.contains("copy") ? copyLabel(true) : t("key.copied"); } catch { /* clipboard blocked */ }
-  }));
+  wireCopy(root);
   root.querySelectorAll("[data-key-remove]").forEach((b) => (b.onclick = async () => {
     if (!confirmInline(t("pc.confirm_remove", { label: iso(b.dataset.label) }))) return;
     try { await api(`/api/keys/${b.dataset.keyRemove}/remove`, { method: "POST", body: {} }); render(); } catch (e) { alertInline(e.message); }
@@ -3031,11 +3319,11 @@ async function renderUser(main) {
     main.innerHTML = `<section class="view"><p><a href="#users">${t("user.back")}</a></p><p class="muted">${t("user.gone")}</p></section>`;
     return;
   }
-  const [ov, series, models, heat, sess, errs, reqs, keys, ips, pk] = await Promise.all([
+  const [ov, series, models, heat, sess, errs, reqs, keys, ips, pk, bots] = await Promise.all([
     usageApi(`/api/overview?user_id=${id}`), usageApi(`/api/series?range=${range}&granularity=${gran}&split=model&${q}`),
     usageApi(`/api/models?range=${range}&${q}`), usageApi(`/api/heatmap?range=${range}&${q}`), usageApi(`/api/sessions?range=${range}&${q}`),
     usageApi(`/api/errors?range=${range}&${q}`), usageApi(`/api/requests?user_id=${id}&limit=100`), api(`/api/keys?user_id=${id}`), api(`/api/admin/users/${id}/ips`),
-    S.tickets?.enabled ? api(`/api/admin/users/${id}/passkeys`) : null]);
+    S.tickets?.enabled ? api(`/api/admin/users/${id}/passkeys`) : null, S.chatbots?.enabled ? api(`/api/admin/users/${id}/chatbots`) : null]);
   const tot = ov.totals[period];
   const state = u.revoked ? `<span class="badge">${t("users.revoked")}</span>` : !u.enabled ? `<span class="badge">${t("users.disabled")}</span>` : "";
   const share = (b) => `<div class="card tile"><div class="label">${t("user.est_share", { bucket: t(`quota.bucket_${b}`) })}${tipI("share")}</div>
@@ -3073,6 +3361,7 @@ async function renderUser(main) {
       ${machinesCard(keys.keys, null, u.name)}
       ${pk ? `<details class="card table-wrap fold" style="margin-top:16px"><summary><h3>${t("pk.title")} <span class="badge">${nfFull.format(pk.keys.length)}</span></h3></summary><p class="sub">${t("pk.admin_sub")}</p>
         ${passKeyForm()}${passKeysTable(pk.keys)}</details>` : ""}
+      ${bots ? adminBotsCard(bots.bots) : ""}
       <details class="card table-wrap fold" style="margin-top:16px"><summary><h3>${t("user.ips")}${tipI("user_ips")} <span class="badge">${nfFull.format(ips.ips.length)}${ips.more ? "+" : ""}</span></h3></summary><p class="sub">${t("user.ips_sub")}</p>${ips.ips.length ? `<table class="data"><thead><tr><th>${t("user.ip")}</th><th>${t("user.ip_place")}</th><th>${t("user.ip_source")}</th><th>${t("user.ip_first")}</th><th>${t("user.ip_last")}</th><th class="r">${t("user.ip_count")}</th></tr></thead><tbody>
         ${ips.ips.map((r) => `<tr><td><bdi class="nowrap">${esc(r.ip)}</bdi></td><td>${r.country ? esc(fmtPlace(r)) : "—"}</td><td>${t(`user.ip_src_${r.source}`)}</td><td class="nowrap">${fmtDate(r.first_seen)}</td><td class="nowrap">${fmtAgo(r.last_seen)}</td><td class="r">${nfFull.format(r.count)}</td></tr>`).join("")}
         </tbody></table>` : `<p class="muted">${t("user.no_ips")}</p>`}</details>
@@ -3081,6 +3370,7 @@ async function renderUser(main) {
   wireUserActions(main, users);
   wireMachines(main);
   if (pk) wirePassKeys(main, u);
+  if (bots) wireAdminBots(main);
   wireMore(main);
   wireContent(main);
   if (series.points.length) stackedTime($("#u-usage"), series.points, "weighted", "model", gran);
@@ -3591,6 +3881,7 @@ async function boot() {
     const s = await api("/api/session");
     S.user = s.user; S.csrf = s.csrf; S.install = s.install && { unix: s.install, windows: s.install_windows, windowsFile: s.install_windows_file };
     S.tickets = s.tickets || { enabled: false };
+    S.chatbots = s.chatbots || { enabled: false };
     if (s.settings) S.settings = { ...S.settings, ...s.settings };
     Object.assign(TIPS, isAdmin() ? ADMIN_TIPS : USER_TIPS);
     $("#cred-pill").hidden = !s.credential;
@@ -3617,6 +3908,7 @@ function route() {
   const h = location.hash.slice(1), m = /^user\/(\d+)$/.exec(h), a = /^authorize\/([A-Za-z-]+)$/.exec(h);
   if (m) { S.tab = "user"; S.userId = +m[1]; return true; }
   if (a) { S.tab = "authorize"; S.authCode = a[1]; return true; }
+  if (/^chatbots\/(\d+|new)$/.test(h)) { S.tab = "chatbots"; return true; }   // renderChatbots reads the rest
   // An old /pricing link lands here as #pricing: a user's prices are on the overview; an admin's tab has the name.
   if (h === "pricing" && !isAdmin()) { S.tab = "overview"; S.toPrices = true; history.replaceState(null, "", "#overview"); return true; }
   const pm = /^payment\/(\d+)$/.exec(h);

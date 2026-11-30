@@ -63,7 +63,7 @@ async def test_crud_roundtrip(on):
         assert r.status_code == 200, r.text
         bot = r.json()["bot"]
         listed = (await c.get("/api/me/chatbots", headers=h)).json()
-        assert listed["max"] == 3 and listed["public_url"] == "https://bot.example.com"
+        assert listed["max"] == 3 and listed["public_url"] == "https://bot.example.com" and listed["has_pass"] is True
         (b,) = listed["bots"]
         assert b["snippet"] == f'<script src="https://bot.example.com/w/{bot["public_id"]}.js" async></script>'
         assert b["owner_token"] and b["verified"] == [] and b["enabled"] is False
@@ -200,7 +200,12 @@ async def test_no_pass_account_cannot_set_up_bots(on):
                   await c.post(base + "/verify", headers=h), await c.post(base + "/refresh", headers=h),
                   await c.post(base + "/enabled", json={"on": True}, headers=h)):
             assert r.status_code == 403 and r.json()["error"] == msg, r.request.url
-        assert (await c.get("/api/me/chatbots", headers=h)).status_code == 200
+        listed = await c.get("/api/me/chatbots", headers=h)
+        assert listed.status_code == 200 and listed.json()["has_pass"] is False   # the tab explains, not a bare error
+        # Turning a bot off never needs a pass either (a former pass holder can still stop theirs).
+        conn.execute("UPDATE chatbots SET enabled=1 WHERE id=?", (bot["id"],))
+        r = await c.post(base + "/enabled", json={"on": False}, headers=h)
+        assert r.status_code == 200 and r.json()["bot"]["enabled"] is False and store.get(conn, bot["id"])["enabled"] == 0
         assert (await c.post(base + "/delete", headers=h)).status_code == 200   # removing one never needs a pass
 
 
@@ -286,3 +291,16 @@ def test_store_errors_read_in_persian(tmp_path):
     out = node(tmp_path, "fa", f"this.out = {_json.dumps(msgs)}.map(errMsg);")
     assert [m for m, fa in zip(msgs, out) if fa == m] == []
     assert "Claude Code" not in " ".join(out)
+
+
+async def test_dashboard_may_frame_the_panel_only_when_on(env):  # noqa: F811
+    """The Try it panel (4.8): the dashboard's frame-src names the bot host while chatbots are on, and nothing else new."""
+    gw, conn, ids, keys = env
+    csp = lambda r: dict(d.strip().split(" ", 1) for d in r.headers["content-security-policy"].split(";"))
+    async with asgi_client(create_dashboard_app(gw)) as c:
+        assert csp(await c.get("/"))["frame-src"] == "'none'"
+    gw.cfg.chatbots.enabled = True
+    gw.cfg.chatbots.public_url = "https://bot.example.com/"
+    async with asgi_client(create_dashboard_app(gw)) as c:
+        got = csp(await c.get("/"))
+    assert got["frame-src"] == "https://bot.example.com" and "bot.example.com" not in got["connect-src"] + got["script-src"]
