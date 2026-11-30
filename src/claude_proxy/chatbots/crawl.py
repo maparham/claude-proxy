@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import time
@@ -13,6 +14,8 @@ from urllib.parse import urljoin, urlsplit
 
 from . import CONTENT_CAP_TOKENS, ChatbotError, fetch as fetchmod, store
 
+logger = logging.getLogger("claude_proxy")
+
 MAX_URLS = 200
 MAX_TEXT_CHARS = 60_000
 CONCURRENCY = 4
@@ -20,6 +23,8 @@ MAX_SITEMAP_DEPTH = 2
 MAX_SITEMAP_FILES = 20
 FAILED_SHARE = 0.25
 STALE_S = 3600   # a crawl still "running" this long after its start crashed: it blocks no new one and is marked failed
+PARSE_CHUNK = 65_536
+PARSE_DEADLINE_S = 3.0
 
 _SKIP = {"script", "style", "nav", "header", "footer", "noscript", "svg", "form", "title"}
 _MAIN = {"main", "article"}
@@ -89,10 +94,34 @@ def _collapse(parts: list[str]) -> str:
     return " ".join("".join(parts).split())
 
 
+class ParseTimeout(Exception):
+    pass
+
+
+# A "<" that does not open a tag closed before the next "<" becomes "&lt;": the stdlib parser rescans from every such
+# opener, which is quadratic ("a<b" * n, "<a " * n), and its text is the same "<" either way. One linear pass.
+_TAG_OR_LT = re.compile(r"(<[A-Za-z/!?][^<>]*>)|<")
+
+
+def _neutralise(html: str) -> str:
+    return _TAG_OR_LT.sub(lambda m: m.group(1) or "&lt;", html)
+
+
+def _parse(parser: HTMLParser, html: str) -> None:
+    """Feed in chunks against a wall-clock deadline (ParseTimeout past it). Synchronous: callers off the event loop
+    run it in a thread."""
+    deadline = time.monotonic() + PARSE_DEADLINE_S
+    html = _neutralise(html)
+    for i in range(0, len(html), PARSE_CHUNK):
+        if time.monotonic() > deadline:
+            raise ParseTimeout()
+        parser.feed(html[i:i + PARSE_CHUNK])
+    parser.close()
+
+
 def extract(html: str, url: str) -> dict:
     p = _Extractor()
-    p.feed(html)
-    p.close()
+    _parse(p, html)
     text = _collapse(p.main_text) or _collapse(p.all_text)
     canonical = urljoin(url, p.canonical) if p.canonical else ""
     return {"title": _collapse(p.title_parts), "lang": p.lang, "canonical": canonical, "text": text[:MAX_TEXT_CHARS]}
@@ -120,7 +149,7 @@ async def verify_origin(origin: str, token: str, *, fetcher=fetchmod.fetch) -> b
     try:
         _u, _t, body = await fetcher(origin + "/", allowed)
         m = _Meta()
-        m.feed(body.decode("utf-8", "replace"))
+        await asyncio.to_thread(_parse, m, body.decode("utf-8", "replace"))
         if token in m.contents:
             return True
     except Exception:
@@ -217,7 +246,10 @@ async def _fetch_page(fetcher, allowed: set[str], url: str, sem: asyncio.Semapho
             return {"url": url, "error": e.reason}
         except Exception:
             return {"url": url, "error": "error"}
-    x = extract(body.decode("utf-8", "replace"), final)
+    try:
+        x = await asyncio.to_thread(extract, body.decode("utf-8", "replace"), final)
+    except ParseTimeout:
+        return {"url": url, "error": "parse"}
     return {"url": url, "title": x["title"], "lang": x["lang"], "text": x["text"], "tokens": estimate_tokens(x["text"])}
 
 
@@ -234,19 +266,38 @@ def _crawl_row(conn, crawl_id: int) -> dict:
 
 def _finish(conn, crawl_id: int, bot_id: int, status: str, ended: float, reason: str | None = None,
             pages: list[dict] | None = None, tokens: int = 0, ok: int = 0, failed: int = 0) -> dict:
-    for p in pages or []:
-        conn.execute("INSERT INTO chatbot_pages(crawl_id, url, title, lang, text, tokens, error) VALUES(?,?,?,?,?,?,?)",
-                     (crawl_id, p["url"], p.get("title"), p.get("lang"), p.get("text"), p.get("tokens", 0), p.get("error")))
-    conn.execute("UPDATE chatbot_crawls SET status=?, ended_at=?, tokens=?, pages_ok=?, pages_failed=?, reason=? WHERE id=?",
-                 (status, int(ended), tokens, ok, failed, reason, crawl_id))
-    if status == "ok":
-        conn.execute("UPDATE chatbots SET active_crawl_id=? WHERE id=?", (crawl_id, bot_id))
+    """The crawl's row once recorded; {"id", "bot_id", "status": "deleted"} when the bot was deleted mid-crawl (its
+    crawl row cascaded away), checked in the same transaction as the writes."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if conn.execute("SELECT 1 FROM chatbot_crawls WHERE id=?", (crawl_id,)).fetchone() is None:
+            conn.execute("COMMIT")
+            logger.info("chatbot %d: deleted mid-crawl; crawl %d not recorded", bot_id, crawl_id)
+            return {"id": crawl_id, "bot_id": bot_id, "status": "deleted"}
+        for p in pages or []:
+            conn.execute("INSERT INTO chatbot_pages(crawl_id, url, title, lang, text, tokens, error) VALUES(?,?,?,?,?,?,?)",
+                         (crawl_id, p["url"], p.get("title"), p.get("lang"), p.get("text"), p.get("tokens", 0), p.get("error")))
+        conn.execute("UPDATE chatbot_crawls SET status=?, ended_at=?, tokens=?, pages_ok=?, pages_failed=?, reason=? WHERE id=?",
+                     (status, int(ended), tokens, ok, failed, reason, crawl_id))
+        if status == "ok":
+            conn.execute("UPDATE chatbots SET active_crawl_id=? WHERE id=?", (crawl_id, bot_id))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
     return _crawl_row(conn, crawl_id)
 
 
 def _unverify(conn, bot: dict, passed: list[str]) -> None:
-    conn.execute("UPDATE chatbots SET verified_json=? WHERE id=?", (json.dumps(passed), bot["id"]))
-    store.set_enabled(conn, bot["id"], bot["user_id"], False)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if store.get(conn, bot["id"]) is not None:   # else deleted mid-crawl: _finish reports it
+            conn.execute("UPDATE chatbots SET verified_json=? WHERE id=?", (json.dumps(passed), bot["id"]))
+            store.set_enabled(conn, bot["id"], bot["user_id"], False)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 RECRAWL_S = 24 * 3600

@@ -306,3 +306,66 @@ async def test_maintenance_cadence(monkeypatch, enabled, has_pool, recrawls):
     assert sleeps == [3600] * 8
     assert cleanups == [0.0, 6 * 3600.0]          # at the start and 6 h later, not hourly
     assert len(recrawl_calls) == recrawls
+
+
+@pytest.mark.parametrize("hostile", ["a<b" * 100_000, "<a " * 100_000, '<b x="' * 50_000, "a<" * 150_000],
+                         ids=["a<b", "<a ", "<b x=", "a<"])
+def test_extract_hostile_markup_is_fast(hostile):
+    # The stdlib parser is quadratic on unclosed tag openers; stray "<" are neutralised before it sees them.
+    t = time.monotonic()
+    try:
+        r = crawl.extract(hostile, "https://e.com/")
+        assert r["text"]
+    except crawl.ParseTimeout:
+        pass
+    assert time.monotonic() - t < 2
+
+
+def test_extract_keeps_a_stray_lt_as_text():
+    assert crawl.extract("<p>1 < 2 and a<b</p>", "https://e.com/")["text"] == "1 < 2 and a<b"
+
+
+def test_extract_gives_up_past_its_deadline(monkeypatch):
+    monkeypatch.setattr(crawl, "PARSE_DEADLINE_S", 0.0)
+    with pytest.raises(crawl.ParseTimeout):
+        crawl.extract("<p>x</p>" * 20_000, "https://e.com/")
+
+
+async def test_page_failing_to_parse_is_a_parse_error(monkeypatch):
+    def slow(html, url):
+        raise crawl.ParseTimeout()
+    monkeypatch.setattr(crawl, "extract", slow)
+    import asyncio
+    r = await crawl._fetch_page(Site({ORIGIN + "/a": "x"}), {ORIGIN}, ORIGIN + "/a", asyncio.Semaphore(1))
+    assert r == {"url": ORIGIN + "/a", "error": "parse"}
+
+
+class Deleting(Site):
+    """Deletes the bot when `at` is fetched, as its owner might mid-crawl."""
+    def __init__(self, files, conn, bot, at):
+        super().__init__(files)
+        self.conn, self.bot, self.at = conn, bot, at
+
+    async def __call__(self, url, allowed, **kw):
+        if url == self.at:
+            uid = store.get(self.conn, self.bot)["user_id"]
+            assert store.delete(self.conn, self.bot, uid)
+        return await super().__call__(url, allowed, **kw)
+
+
+async def test_bot_deleted_mid_crawl(db):
+    _, conn = db
+    bot = mkbot(conn)
+    pages = {ORIGIN + "/a": page("A"), ORIGIN + "/b": page("B")}
+    f = Deleting(site(pages).files, conn, bot, ORIGIN + "/b")
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "deleted"
+    assert conn.execute("SELECT COUNT(*) FROM chatbot_pages").fetchone()[0] == 0
+
+
+async def test_bot_deleted_while_checking_ownership(db):
+    _, conn = db
+    bot = mkbot(conn, origins=(ORIGIN, "https://other.com"))
+    f = Deleting(site({}).files, conn, bot, ORIGIN + "/")
+    r = await crawl.run(Pool(conn), bot, fetcher=f)
+    assert r["status"] == "deleted"
