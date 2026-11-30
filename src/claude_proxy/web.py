@@ -46,6 +46,8 @@ from .capacity import NO_REPORT
 from .credentials import BackendStatus, OAuthBackend, list_accounts
 from .config import LENGTHS
 from .gateway import Gateway
+from .chatbots import CONTENT_CAP_TOKENS, MAX_BOTS, RETENTION_DAYS, ChatbotError
+from .chatbots import crawl as cb_crawl, fetch as cb_fetch, gate as cb_gate, store as cb_store
 
 logger = logging.getLogger("claude_proxy")
 
@@ -250,6 +252,10 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
     async def _trial_error(request, exc: trials.TrialError):
         return JSONResponse(status_code=exc.status, content={"error": exc.message})
 
+    @app.exception_handler(ChatbotError)
+    async def _chatbot_error(request, exc: ChatbotError):
+        return JSONResponse(status_code=exc.status, content={"error": str(exc)})
+
     @app.exception_handler(referrals.ReferralError)
     async def _referral_error(request, exc: referrals.ReferralError):
         return JSONResponse(status_code=exc.status, content={"error": exc.message})
@@ -445,6 +451,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
                     if acct is not None else {"utilization_pct": None, "resets_at": None, "stale": True}
                 out["account"][b] = {k: att[k] for k in ("utilization_pct", "resets_at", "stale")}
         out["tickets"] = {"enabled": cfg.tickets.enabled}
+        out["chatbots"] = {"enabled": cfg.chatbots.enabled}
         if is_admin(user) and cfg.tickets.enabled:
             out["tickets"] |= {"tiers": tickets.effective_tiers(conn, cfg),
                                "currencies": list(tickets.currencies(cfg)), "lengths": LENGTHS,
@@ -1136,9 +1143,12 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
 
     # ---------- pass app keys (2026-11-18 spec) ----------
 
-    def not_a_computer(user):
-        # A leaked laptop key must not mint app keys that outlive the laptop's removal, nor revoke the owner's others.
+    def not_a_computer(user, bots: bool = False):
+        # A leaked laptop key must not mint app keys that outlive the laptop's removal, nor revoke the owner's others
+        # (nor make, change or delete the owner's chatbots).
         if user.get("machine_key_id") or user.get("session_key_id"):
+            if bots:
+                fail(403, "A computer's key cannot manage chatbots. Sign in with your first key to manage them.")
             fail(403, "A computer's key cannot manage app keys. Sign in with your first key to manage them.")
 
     def need_passes():
@@ -1204,6 +1214,210 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         if owner is None or not passkeys.revoke_key(conn, owner, kid, actor["id"]):
             fail(404, "No such app key.")
         return {"ok": True}
+
+    # ---------- site chatbots (2026-11-29 design, 4.1, 4.7, 4.8) ----------
+
+    # Crawls started here, by bot id, held until done: asyncio keeps only weak references to tasks, and one bot crawls
+    # at a time (a running row from elsewhere also blocks, for CRAWL_STALE_S).
+    crawls: dict[int, asyncio.Task] = {}
+    app.state.chatbot_crawls = crawls
+
+    def need_chatbots():
+        if not cfg.chatbots.enabled:
+            fail(404, "Chatbots are not enabled on this gateway.")
+
+    def writer(request: Request):
+        user = principal(request, write=True)
+        need_chatbots()
+        not_a_computer(user, bots=True)
+        return user
+
+    def reader(request: Request):
+        user = principal(request)
+        need_chatbots()
+        return user
+
+    def own_bot(user, bot_id: int) -> dict:
+        bot = cb_store.get(conn, bot_id)
+        if bot is None or bot["user_id"] != user["id"]:
+            fail(404, "No such bot.")   # never 403: another user's ids stay unknown
+        return bot
+
+    def any_bot(bot_id: int) -> dict:
+        bot = cb_store.get(conn, bot_id)
+        if bot is None:
+            fail(404, "No such bot.")
+        return bot
+
+    def crawl_summary(crawl_id) -> dict | None:
+        if crawl_id is None:
+            return None
+        r = conn.execute("SELECT id, started_at, ended_at, status, tokens, pages_ok, pages_failed, reason "
+                         "FROM chatbot_crawls WHERE id=?", (crawl_id,)).fetchone()
+        return dict(r) if r else None
+
+    def latest_crawl_id(bot_id: int):
+        return conn.execute("SELECT MAX(id) FROM chatbot_crawls WHERE bot_id=?", (bot_id,)).fetchone()[0]
+
+    def bot_view(bot: dict, now: float) -> dict:
+        public = cfg.chatbots.public_url.rstrip("/")
+        out = {k: v for k, v in bot.items() if k != "pass_key_id"}
+        out["enabled"] = bool(bot["enabled"])
+        out["snippet"] = f'<script src="{public}/w/{bot["public_id"]}.js" async></script>'
+        out["active_crawl"] = crawl_summary(bot["active_crawl_id"])
+        out["latest_crawl"] = crawl_summary(latest_crawl_id(bot["id"]))
+        out["crawling"] = bot["id"] in crawls or crawl_running(bot["id"], now)
+        out["messages_today"] = cb_gate.messages_today(conn, bot, now)
+        out["pass_use"] = cb_gate.pass_use(conn, cfg, bot, now)
+        return out
+
+    def crawl_running(bot_id: int, now: float) -> bool:
+        return conn.execute("SELECT 1 FROM chatbot_crawls WHERE bot_id=? AND status='running' AND started_at>?",
+                            (bot_id, int(now - CRAWL_STALE_S))).fetchone() is not None
+
+    def crawl_pages(crawl_id) -> dict | None:
+        c = crawl_summary(crawl_id)
+        if c is None:
+            return None
+        rows = conn.execute("SELECT url, title, lang, tokens, LENGTH(text) AS chars, error FROM chatbot_pages "
+                            "WHERE crawl_id=? ORDER BY url", (crawl_id,))
+        return {"crawl": c, "pages": [dict(r) for r in rows]}
+
+    def conversations(bot: dict, days: int) -> dict:
+        days = max(1, min(RETENTION_DAYS, days))
+        return {"conversations": cb_store.transcripts(conn, bot["id"], time.time() - days * 86400), "days": days}
+
+    def conversation(bot: dict, cid: str) -> dict:
+        r = conn.execute("SELECT id, bot_id, started_at, last_at, page_url, messages FROM chatbot_conversations WHERE id=?",
+                         (cid,)).fetchone()
+        if r is None or r["bot_id"] != bot["id"]:
+            fail(404, "No such conversation.")
+        return {"conversation": {k: r[k] for k in ("id", "started_at", "last_at", "page_url", "messages")},
+                "messages": cb_store.transcript(conn, cid)}
+
+    def body_on(body: dict) -> bool:
+        if not isinstance(body.get("on"), bool):
+            fail(400, "Send on: true or false.")
+        return body["on"]
+
+    @app.get("/api/me/chatbots")
+    async def me_chatbots(request: Request):
+        user = reader(request)
+        now = time.time()
+        return {"bots": [bot_view(b, now) for b in cb_store.for_user(conn, user["id"])],
+                "public_url": cfg.chatbots.public_url, "max": MAX_BOTS, "default_model": cfg.chatbots.default_model}
+
+    @app.post("/api/me/chatbots")
+    async def me_chatbot_add(request: Request):
+        user = writer(request)
+        bot = cb_store.create(conn, cfg, user["id"], await _json(request))
+        return {"ok": True, "bot": bot_view(bot, time.time())}
+
+    @app.post("/api/me/chatbots/{bot_id}")
+    async def me_chatbot_edit(request: Request, bot_id: int):
+        user = writer(request)
+        own_bot(user, bot_id)
+        bot = cb_store.update(conn, cfg, bot_id, user["id"], await _json(request))
+        return {"ok": True, "bot": bot_view(bot, time.time())}
+
+    @app.post("/api/me/chatbots/{bot_id}/delete")
+    async def me_chatbot_delete(request: Request, bot_id: int):
+        user = writer(request)
+        own_bot(user, bot_id)
+        cb_store.delete(conn, bot_id, user["id"])
+        return {"ok": True}
+
+    @app.post("/api/me/chatbots/{bot_id}/enabled")
+    async def me_chatbot_enabled(request: Request, bot_id: int):
+        user = writer(request)
+        own_bot(user, bot_id)
+        bot = cb_store.set_enabled(conn, bot_id, user["id"], body_on(await _json(request)))
+        return {"ok": True, "bot": bot_view(bot, time.time())}
+
+    @app.post("/api/me/chatbots/{bot_id}/verify")
+    async def me_chatbot_verify(request: Request, bot_id: int):
+        user = writer(request)
+        bot = own_bot(user, bot_id)
+        checks = await asyncio.gather(*(cb_crawl.verify_origin(o, bot["owner_token"], fetcher=cb_fetch.fetch)
+                                        for o in bot["origins"]))
+        bot = cb_store.set_verified(conn, bot_id, user["id"], [o for o, ok in zip(bot["origins"], checks) if ok])
+        return {"ok": True, "origins": [{"origin": o, "ok": ok} for o, ok in zip(bot["origins"], checks)],
+                "bot": bot_view(bot, time.time())}
+
+    @app.post("/api/me/chatbots/{bot_id}/refresh")
+    async def me_chatbot_refresh(request: Request, bot_id: int):
+        user = writer(request)
+        own_bot(user, bot_id)
+        # Checked and claimed with no await between, so two clicks cannot both start one.
+        if bot_id in crawls or crawl_running(bot_id, time.time()):
+            fail(409, "A crawl is already running for this bot.")
+        # On the dashboard's loop, which outlives the request; its queries go through the gateway's pool (crawl.run).
+        task = asyncio.create_task(cb_crawl.run(gw.db, bot_id, fetcher=cb_fetch.fetch))
+        crawls[bot_id] = task
+
+        def done(t: asyncio.Task):
+            crawls.pop(bot_id, None)
+            if not t.cancelled() and t.exception() is not None:
+                logger.error("chatbot %d: crawl failed", bot_id, exc_info=t.exception())
+        task.add_done_callback(done)
+        return {"ok": True}
+
+    @app.get("/api/me/chatbots/{bot_id}/pages")
+    async def me_chatbot_pages(request: Request, bot_id: int):
+        bot = own_bot(reader(request), bot_id)
+        return {"active": crawl_pages(bot["active_crawl_id"]), "latest": crawl_pages(latest_crawl_id(bot_id)),
+                "cap": CONTENT_CAP_TOKENS}
+
+    @app.get("/api/me/chatbots/{bot_id}/transcripts")
+    async def me_chatbot_transcripts(request: Request, bot_id: int, days: int = RETENTION_DAYS):
+        return conversations(own_bot(reader(request), bot_id), days)
+
+    @app.get("/api/me/chatbots/{bot_id}/transcripts/{cid}")
+    async def me_chatbot_transcript(request: Request, bot_id: int, cid: str):
+        return conversation(own_bot(reader(request), bot_id), cid)
+
+    @app.get("/api/me/chatbots/{bot_id}/privacy")
+    async def me_chatbot_privacy(request: Request, bot_id: int, lang: str = "en"):
+        bot = own_bot(reader(request), bot_id)
+        if lang not in CHATBOT_PRIVACY:
+            fail(400, "lang must be en, de or fa.")
+        return {"text": chatbot_privacy(bot, cfg.chatbots.public_url, lang)}
+
+    @app.get("/api/admin/users/{uid}/chatbots")
+    async def admin_user_chatbots(request: Request, uid: int):
+        admin(request)
+        need_chatbots()
+        u = target_user(str(uid))
+        now = time.time()
+        return {"bots": [bot_view(b, now) for b in cb_store.for_user(conn, u["id"])]}
+
+    @app.post("/api/admin/chatbots/{bot_id}/enabled")
+    async def admin_chatbot_enabled(request: Request, bot_id: int):
+        actor = admin(request, write=True)
+        need_chatbots()
+        bot = any_bot(bot_id)
+        bot = cb_store.set_enabled(conn, bot_id, bot["user_id"], body_on(await _json(request)), actor["id"])
+        return {"ok": True, "bot": bot_view(bot, time.time())}
+
+    @app.post("/api/admin/chatbots/{bot_id}/delete")
+    async def admin_chatbot_delete(request: Request, bot_id: int):
+        actor = admin(request, write=True)
+        need_chatbots()
+        bot = any_bot(bot_id)
+        cb_store.delete(conn, bot_id, bot["user_id"], actor["id"])
+        return {"ok": True}
+
+    @app.get("/api/admin/chatbots/{bot_id}/transcripts")
+    async def admin_chatbot_transcripts(request: Request, bot_id: int, days: int = RETENTION_DAYS):
+        admin(request)
+        need_chatbots()
+        return conversations(any_bot(bot_id), days)
+
+    @app.get("/api/admin/chatbots/{bot_id}/transcripts/{cid}")
+    async def admin_chatbot_transcript(request: Request, bot_id: int, cid: str):
+        admin(request)
+        need_chatbots()
+        return conversation(any_bot(bot_id), cid)
 
     @app.post("/api/admin/users")
     async def create_user(request: Request):
@@ -2408,6 +2622,50 @@ def install_ps1(cfg) -> str:
             "# then sets up gclaude.\n"
             "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor "
             "[Net.SecurityProtocolType]::Tls12\n" + run)
+
+
+CRAWL_STALE_S = 3600   # a crawl still "running" after this long crashed: it no longer blocks a refresh
+
+# The paragraph an owner puts on the site's privacy page (design 2026-11-29, 4.7): what is sent, to whom (this chat
+# service, Cloudflare for the challenge, Anthropic), kept 30 days, readable by the owner; no sensitive data.
+CHATBOT_PRIVACY = {
+    "en": ("Chat assistant. The chat box on {site} is an AI assistant that answers from this site's pages. When you use "
+           "it, your messages, their times and the address of the page you started on are sent to the chat service at "
+           "{service}, which runs the assistant for the owner of this site. To write the replies, your messages are "
+           "passed to Anthropic, the company whose AI model answers them. Before a conversation starts, Cloudflare's "
+           "Turnstile check confirms that you are a person; it processes technical data from your browser, such as your "
+           "IP address. Your IP address is kept only in a scrambled (hashed) form that changes daily, to limit misuse. "
+           "Conversations are kept for {days} days and then deleted; until then the owner of this site, and the "
+           "administrator of the chat service, can read them. Please do not share sensitive personal data in the chat: "
+           "what you write, for example about politics, may reveal your opinions."),
+    "de": ("Chat-Assistent. Das Chatfenster auf {site} ist ein KI-Assistent, der aus den Seiten dieser Website antwortet. "
+           "Wenn Sie ihn nutzen, werden Ihre Nachrichten, deren Zeitpunkt und die Adresse der Seite, auf der Sie den Chat "
+           "begonnen haben, an den Chat-Dienst unter {service} übermittelt, der den Assistenten für den Betreiber dieser "
+           "Website betreibt. Um die Antworten zu schreiben, werden Ihre Nachrichten an Anthropic weitergegeben, das "
+           "Unternehmen, dessen KI-Modell sie beantwortet. Bevor ein Gespräch beginnt, prüft Cloudflare Turnstile, dass "
+           "Sie ein Mensch sind; dabei werden technische Daten Ihres Browsers verarbeitet, etwa Ihre IP-Adresse. Ihre "
+           "IP-Adresse wird nur in unkenntlich gemachter (gehashter), täglich wechselnder Form gespeichert, um Missbrauch "
+           "zu begrenzen. Gespräche werden {days} Tage aufbewahrt und dann gelöscht; bis dahin können der Betreiber "
+           "dieser Website und der Administrator des Chat-Dienstes sie lesen. Bitte teilen Sie im Chat keine sensiblen "
+           "personenbezogenen Daten: Was Sie schreiben, etwa zu politischen Themen, kann Ihre Meinungen offenbaren."),
+    "fa": ("دستیار گفتگو. پنجره‌ی گفتگوی {site} یک دستیار هوش مصنوعی است که از روی صفحه‌های همین سایت جواب می‌دهد. "
+           "وقتی از آن استفاده می‌کنید، پیام‌هایتان، زمان آن‌ها و آدرس صفحه‌ای که گفتگو را از آن شروع کرده‌اید به سرویس "
+           "گفتگو در {service} فرستاده می‌شود که این دستیار را برای صاحب این سایت اجرا می‌کند. برای نوشتن جواب‌ها، "
+           "پیام‌های شما به Anthropic فرستاده می‌شود، شرکتی که مدل هوش مصنوعی‌اش به آن‌ها جواب می‌دهد. پیش از شروع "
+           "گفتگو، بررسی Turnstile از Cloudflare تأیید می‌کند که شما انسان هستید؛ این بررسی اطلاعات فنی مرورگر شما، "
+           "مثل آدرس IP، را پردازش می‌کند. آدرس IP شما فقط به شکل هش‌شده که هر روز عوض می‌شود، برای جلوگیری از "
+           "سوءاستفاده نگه داشته می‌شود. گفتگوها {days} روز نگه داشته و بعد پاک می‌شوند؛ تا آن زمان صاحب این سایت و "
+           "مدیر سرویس گفتگو می‌توانند آن‌ها را بخوانند. لطفاً اطلاعات شخصی حساس را در گفتگو ننویسید: آنچه می‌نویسید، "
+           "مثلاً درباره‌ی سیاست، ممکن است نظرهای شما را نشان دهد."),
+}
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+
+
+def chatbot_privacy(bot: dict, public_url: str, lang: str) -> str:
+    site = urlsplit(bot["site_url"]).hostname or bot["site_url"]
+    service = urlsplit(public_url).hostname or public_url
+    days = str(RETENTION_DAYS).translate(_FA_DIGITS) if lang == "fa" else str(RETENTION_DAYS)
+    return CHATBOT_PRIVACY[lang].format(site=site, service=service, days=days)
 
 
 def _public_user(u) -> dict:

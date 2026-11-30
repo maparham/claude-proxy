@@ -120,6 +120,7 @@ def test_bot_cap_5h(env, monkeypatch):
     pk_row(conn, uid, bot["pass_key_id"], TNOW - 6 * 3600, t["id"], i=5000)  # before the 5-hour window
     # 5 h: 10 x 310/1000 = 3.1 >= 3.0. 7 d: 10 x 5310/6000 = 8.85, under 30 of 100.
     assert gate.bot_cap_reason(conn, cfg, bot, TNOW) == "cap_5h"
+    assert gate.pass_use(conn, cfg, bot, TNOW) == {"pct_5h": 31.0, "pct_7d": 8.8}   # the dashboard's numbers, same math
     conn.execute("UPDATE requests SET input_tokens=290 WHERE pass_key_id=? AND input_tokens=310", (bot["pass_key_id"],))
     conn.execute("UPDATE requests SET input_tokens=310 WHERE pass_key_id=? AND input_tokens=290", (other["pass_key_id"],))
     assert gate.bot_cap_reason(conn, cfg, bot, TNOW) is None
@@ -129,6 +130,7 @@ def test_bot_cap_5h(env, monkeypatch):
     assert gate.bot_cap_reason(conn, cfg, bot, TNOW) == "cap_7d"
     monkeypatch.setattr(limits, "serving", lambda *a, **k: (None, []))
     assert gate.bot_cap_reason(conn, cfg, bot, TNOW) is None
+    assert gate.pass_use(conn, cfg, bot, TNOW) == {"pct_5h": None, "pct_7d": None}
 
 
 def test_bot_cap_real_pass(env):

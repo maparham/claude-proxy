@@ -21,13 +21,13 @@ CONVERSATION_MAX = 40
 SECRET_KEY = "chatbot_secret"
 
 
-def bot_cap_reason(conn, cfg, bot: dict, now: float) -> str | None:
-    """"cap_5h" / "cap_7d" when the bot's key has used cap_pct % of the serving pass's 5-hour or weekly limit. The bot's
-    points are the pass's measured use times the bot's part of the pass's weighted tokens in the same window. None
-    without a serving pass (the gate refuses it then)."""
+def _bot_points(conn, cfg, bot: dict, now: float):
+    """(reason, the bot's points or None when the pass used nothing in the window, the window's limit) for each of the
+    serving pass's 5-hour and weekly limits. The bot's points are the pass's measured use times the bot's part of the
+    pass's weighted tokens in the same window. Nothing without a serving pass."""
     t, sts = limits.serving(conn, cfg, bot["user_id"], now)
     if t is None:
-        return None
+        return
     for st in sts:
         if st.current is None or st.limit is None or st.kind not in ("share_5h", "share_7d"):
             continue
@@ -40,11 +40,28 @@ def bot_cap_reason(conn, cfg, bot: dict, now: float) -> str | None:
             since, reason = week[0], "cap_7d"
         whole = _weighted_since(conn, cfg, bot["user_id"], since, now, ticket_id=t["id"])
         if whole <= 0:
+            yield reason, None, st.limit
             continue
         mine = _weighted_since(conn, cfg, bot["user_id"], since, now, ticket_id=t["id"], pass_key_id=bot["pass_key_id"])
-        if st.current * mine / whole >= bot["cap_pct"] / 100 * st.limit:
+        yield reason, st.current * mine / whole, st.limit
+
+
+def bot_cap_reason(conn, cfg, bot: dict, now: float) -> str | None:
+    """"cap_5h" / "cap_7d" when the bot's key has used cap_pct % of the serving pass's 5-hour or weekly limit. None
+    without a serving pass (the gate refuses it then)."""
+    for reason, used, limit in _bot_points(conn, cfg, bot, now):
+        if used is not None and used >= bot["cap_pct"] / 100 * limit:
             return reason
     return None
+
+
+def pass_use(conn, cfg, bot: dict, now: float) -> dict:
+    """The bot's use of the serving pass, {pct_5h, pct_7d}: percent of each limit (None without a serving pass or that
+    limit), for the owner to read against the bot's cap_pct."""
+    out = {"pct_5h": None, "pct_7d": None}
+    for reason, used, limit in _bot_points(conn, cfg, bot, now):
+        out["pct_" + reason[len("cap_"):]] = round(100 * (used or 0) / limit, 1) if limit > 0 else None
+    return out
 
 
 def _zone(tz: str | None) -> datetime.tzinfo:
@@ -56,12 +73,16 @@ def _zone(tz: str | None) -> datetime.tzinfo:
 
 def daily_reason(conn, bot: dict, now: float) -> str | None:
     """"daily" when the bot's visitors sent `daily_cap` messages since midnight in the owner's time zone."""
+    return "daily" if messages_today(conn, bot, now) >= bot["daily_cap"] else None
+
+
+def messages_today(conn, bot: dict, now: float) -> int:
+    """The visitors' messages to the bot since midnight in the owner's time zone."""
     zone = _zone(bot.get("tz"))
     local = datetime.datetime.fromtimestamp(now, zone)
     midnight = datetime.datetime(local.year, local.month, local.day, tzinfo=zone).timestamp()
-    n = conn.execute("SELECT COUNT(*) FROM chatbot_messages m JOIN chatbot_conversations c ON c.id=m.conversation_id "
-                     "WHERE c.bot_id=? AND m.role='user' AND m.at>=?", (bot["id"], midnight)).fetchone()[0]
-    return "daily" if n >= bot["daily_cap"] else None
+    return conn.execute("SELECT COUNT(*) FROM chatbot_messages m JOIN chatbot_conversations c ON c.id=m.conversation_id "
+                        "WHERE c.bot_id=? AND m.role='user' AND m.at>=?", (bot["id"], midnight)).fetchone()[0]
 
 
 def ip_key(ip: str) -> str:

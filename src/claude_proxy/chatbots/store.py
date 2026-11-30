@@ -216,6 +216,19 @@ def set_enabled(conn, bot_id: int, user_id: int, on: bool, actor: int | None = N
     return get(conn, bot_id)
 
 
+def set_verified(conn, bot_id: int, user_id: int, passed: list[str], actor: int | None = None) -> dict:
+    """Keep `passed` (the origins whose ownership token was found) as the bot's verified set. A bot that is on while an
+    origin of its fails is turned off, as a crawl does."""
+    bot = _owned(conn, bot_id, user_id)
+    passed = [o for o in bot["origins"] if o in passed]
+    conn.execute("UPDATE chatbots SET verified_json=?, updated_at=? WHERE id=?", (json.dumps(passed), int(time.time()), bot_id))
+    db.audit(conn, actor if actor is not None else user_id, "chatbot_verify", db._user_name(conn, user_id),
+             {"bot_id": bot_id, "verified": passed})
+    if bot["enabled"] and len(passed) < len(bot["origins"]):
+        return set_enabled(conn, bot_id, user_id, False, actor)
+    return get(conn, bot_id)
+
+
 def note_refusal(conn, bot_id: int, reason: str, now: float) -> None:
     conn.execute("UPDATE chatbots SET last_refusal=?, last_refusal_at=? WHERE id=?", (reason, int(now), bot_id))
 
