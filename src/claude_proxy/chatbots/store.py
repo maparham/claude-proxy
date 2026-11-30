@@ -225,6 +225,7 @@ def set_verified(conn, bot_id: int, user_id: int, passed: list[str], actor: int 
     db.audit(conn, actor if actor is not None else user_id, "chatbot_verify", db._user_name(conn, user_id),
              {"bot_id": bot_id, "verified": passed})
     if bot["enabled"] and len(passed) < len(bot["origins"]):
+        note_refusal(conn, bot_id, "unverified", time.time())   # the owner sees why it went off
         return set_enabled(conn, bot_id, user_id, False, actor)
     return get(conn, bot_id)
 

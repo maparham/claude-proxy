@@ -1218,18 +1218,23 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
     # ---------- site chatbots (2026-11-29 design, 4.1, 4.7, 4.8) ----------
 
     # Crawls started here, by bot id, held until done: asyncio keeps only weak references to tasks, and one bot crawls
-    # at a time (a running row from elsewhere also blocks, for CRAWL_STALE_S).
+    # at a time (a running row from elsewhere also blocks, for crawl.STALE_S).
     crawls: dict[int, asyncio.Task] = {}
     app.state.chatbot_crawls = crawls
+    verified_at: dict[int, float] = {}   # bot id -> when its origins were last checked here (VERIFY_COOLDOWN_S)
 
     def need_chatbots():
         if not cfg.chatbots.enabled:
             fail(404, "Chatbots are not enabled on this gateway.")
 
-    def writer(request: Request):
+    def writer(request: Request, pass_needed: bool = True):
         user = principal(request, write=True)
         need_chatbots()
         not_a_computer(user, bots=True)
+        # Bots answer on their owner's pass (4.1): only a pass account makes, changes, checks, crawls or turns one on.
+        # Deleting stays open, so a former pass holder can still remove a bot.
+        if pass_needed and not (cfg.tickets.enabled and tickets.is_gated(conn, user["id"])):
+            fail(403, "Chatbots run on a pass; get a pass to set one up.")
         return user
 
     def reader(request: Request):
@@ -1273,7 +1278,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
 
     def crawl_running(bot_id: int, now: float) -> bool:
         return conn.execute("SELECT 1 FROM chatbot_crawls WHERE bot_id=? AND status='running' AND started_at>?",
-                            (bot_id, int(now - CRAWL_STALE_S))).fetchone() is not None
+                            (bot_id, int(now - cb_crawl.STALE_S))).fetchone() is not None
 
     def crawl_pages(crawl_id) -> dict | None:
         c = crawl_summary(crawl_id)
@@ -1305,7 +1310,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         user = reader(request)
         now = time.time()
         return {"bots": [bot_view(b, now) for b in cb_store.for_user(conn, user["id"])],
-                "public_url": cfg.chatbots.public_url, "max": MAX_BOTS, "default_model": cfg.chatbots.default_model}
+                "public_url": cfg.chatbots.public_url.rstrip("/"), "max": MAX_BOTS, "default_model": cfg.chatbots.default_model}
 
     @app.post("/api/me/chatbots")
     async def me_chatbot_add(request: Request):
@@ -1322,7 +1327,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
 
     @app.post("/api/me/chatbots/{bot_id}/delete")
     async def me_chatbot_delete(request: Request, bot_id: int):
-        user = writer(request)
+        user = writer(request, pass_needed=False)
         own_bot(user, bot_id)
         cb_store.delete(conn, bot_id, user["id"])
         return {"ok": True}
@@ -1338,6 +1343,11 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
     async def me_chatbot_verify(request: Request, bot_id: int):
         user = writer(request)
         bot = own_bot(user, bot_id)
+        now = time.time()
+        # Each check fetches the site's pages: repeated clicks must not hammer it.
+        if now - verified_at.get(bot_id, 0.0) < VERIFY_COOLDOWN_S:
+            fail(429, "The site was just checked; wait half a minute before checking again.")
+        verified_at[bot_id] = now
         checks = await asyncio.gather(*(cb_crawl.verify_origin(o, bot["owner_token"], fetcher=cb_fetch.fetch)
                                         for o in bot["origins"]))
         bot = cb_store.set_verified(conn, bot_id, user["id"], [o for o, ok in zip(bot["origins"], checks) if ok])
@@ -1380,7 +1390,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
     async def me_chatbot_privacy(request: Request, bot_id: int, lang: str = "en"):
         bot = own_bot(reader(request), bot_id)
         if lang not in CHATBOT_PRIVACY:
-            fail(400, "lang must be en, de or fa.")
+            fail(400, "The language must be en, de or fa.")
         return {"text": chatbot_privacy(bot, cfg.chatbots.public_url, lang)}
 
     @app.get("/api/admin/users/{uid}/chatbots")
@@ -1396,7 +1406,9 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         actor = admin(request, write=True)
         need_chatbots()
         bot = any_bot(bot_id)
-        bot = cb_store.set_enabled(conn, bot_id, bot["user_id"], body_on(await _json(request)), actor["id"])
+        if body_on(await _json(request)):   # an admin only turns a bot off (4.8); its owner turns it on
+            fail(400, "Admins can only turn a bot off.")
+        bot = cb_store.set_enabled(conn, bot_id, bot["user_id"], False, actor["id"])
         return {"ok": True, "bot": bot_view(bot, time.time())}
 
     @app.post("/api/admin/chatbots/{bot_id}/delete")
@@ -2624,7 +2636,7 @@ def install_ps1(cfg) -> str:
             "[Net.SecurityProtocolType]::Tls12\n" + run)
 
 
-CRAWL_STALE_S = 3600   # a crawl still "running" after this long crashed: it no longer blocks a refresh
+VERIFY_COOLDOWN_S = 30   # between two ownership checks of one bot from the dashboard
 
 # The paragraph an owner puts on the site's privacy page (design 2026-11-29, 4.7): what is sent, to whom (this chat
 # service, Cloudflare for the challenge, Anthropic), kept 30 days, readable by the owner; no sensitive data.

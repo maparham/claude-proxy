@@ -219,3 +219,16 @@ def test_active_pages_sorted(db):
         conn.execute("INSERT INTO chatbot_pages(crawl_id, url, text, error) VALUES(?,?,?,?)", (cid, u, "t", err))
     assert [p["url"] for p in crawl.active_pages(conn, store.get(conn, bot))] == ["https://example.com/a", "https://example.com/b"]
     assert crawl.active_pages(conn, {"active_crawl_id": None}) == []
+
+
+async def test_new_crawl_marks_stale_running_ones_interrupted(db):
+    _, conn = db
+    bot = mkbot(conn)
+    stale = conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?, ?, 'running')",
+                         (bot, 10_000 - crawl.STALE_S)).lastrowid
+    recent = conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?, ?, 'running')",
+                          (bot, 10_000 - crawl.STALE_S + 1)).lastrowid
+    await crawl.run(Pool(conn), bot, fetcher=Site({ORIGIN + "/": META}), now=10_000)
+    rows = {r["id"]: (r["status"], r["reason"], r["ended_at"]) for r in conn.execute("SELECT * FROM chatbot_crawls")}
+    assert rows[stale] == ("failed", "interrupted", 10_000)
+    assert rows[recent] == ("running", None, None)   # under an hour old: maybe still at work elsewhere

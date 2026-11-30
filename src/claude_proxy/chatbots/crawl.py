@@ -19,6 +19,7 @@ CONCURRENCY = 4
 MAX_SITEMAP_DEPTH = 2
 MAX_SITEMAP_FILES = 20
 FAILED_SHARE = 0.25
+STALE_S = 3600   # a crawl still "running" this long after its start crashed: it blocks no new one and is marked failed
 
 _SKIP = {"script", "style", "nav", "header", "footer", "noscript", "svg", "form", "title"}
 _MAIN = {"main", "article"}
@@ -221,6 +222,8 @@ async def _fetch_page(fetcher, allowed: set[str], url: str, sem: asyncio.Semapho
 
 
 def _start(conn, bot_id: int, now: float) -> int:
+    conn.execute("UPDATE chatbot_crawls SET status='failed', reason='interrupted', ended_at=? "
+                 "WHERE bot_id=? AND status='running' AND started_at<=?", (int(now), bot_id, int(now - STALE_S)))
     return conn.execute("INSERT INTO chatbot_crawls(bot_id, started_at, status) VALUES(?,?, 'running')",
                         (bot_id, int(now))).lastrowid
 

@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from claude_proxy import web
 from claude_proxy.chatbots import fetch as fetchmod, store
 from claude_proxy.chatbots.fetch import FetchError
 from claude_proxy.db import add_machine_key
@@ -15,11 +16,20 @@ SITE = "https://shop.example.com"
 NEW = {"name": "Shop bot", "site_url": SITE + "/", "origins": [SITE]}
 
 
+def give_pass(conn, uid):
+    """A pass account (tickets.is_gated): one ticket row of the user's."""
+    conn.execute("INSERT INTO tickets(user_id, user_name, tier, share_pct, length, days, starts_at, ends_at, list_usd, usd, "
+                 "currency, rate, amount, granted_at) VALUES(?, 'u', 'lite', 5, 'week', 7, 0, 1, 1, 1, 'EUR', 1, 1, 0)", (uid,))
+
+
 @pytest.fixture
 def on(env):  # noqa: F811
-    gw = env[0]
+    gw, conn, ids, _ = env
     gw.cfg.chatbots.enabled = True
-    gw.cfg.chatbots.public_url = "https://bot.example.com"
+    gw.cfg.chatbots.public_url = "https://bot.example.com/"   # a trailing slash, dropped in what the API returns
+    gw.cfg.tickets.enabled = True
+    give_pass(conn, ids["alice"])
+    give_pass(conn, ids["bob"])
     return env
 
 
@@ -98,7 +108,9 @@ async def test_computer_key_cannot_write(on):
         for r in (await c.post("/api/me/chatbots", json=NEW, headers=h),
                   await c.post(f"/api/me/chatbots/{bot['id']}", json={"name": "x"}, headers=h),
                   await c.post(f"/api/me/chatbots/{bot['id']}/delete", headers=h),
-                  await c.post(f"/api/me/chatbots/{bot['id']}/refresh", headers=h)):
+                  await c.post(f"/api/me/chatbots/{bot['id']}/refresh", headers=h),
+                  await c.post(f"/api/me/chatbots/{bot['id']}/enabled", json={"on": False}, headers=h),
+                  await c.post(f"/api/me/chatbots/{bot['id']}/verify", headers=h)):
             assert r.status_code == 403 and "computer" in r.json()["error"]
     assert len(store.for_user(conn, ids["alice"])) == 1
 
@@ -157,8 +169,39 @@ async def test_enable_requires_verify_and_crawl(on, monkeypatch):
     async with asgi_client(create_dashboard_app(gw)) as c:
         r = await c.post(f"/api/me/chatbots/{bot['id']}/verify", headers=h)
         assert r.json()["origins"] == [{"origin": SITE, "ok": False}]
+        assert r.json()["bot"]["last_refusal"] == "unverified" and r.json()["bot"]["last_refusal_at"]
     after = store.get(conn, bot["id"])
     assert after["verified"] == [] and after["enabled"] == 0
+
+
+async def test_verify_cooldown(on, monkeypatch):
+    gw, conn, ids, keys = on
+    fake_site(monkeypatch, conn)
+    bot = store.create(conn, gw.cfg, ids["alice"], NEW)
+    h = bearer(keys["alice"])
+    async with asgi_client(create_dashboard_app(gw)) as c:
+        url = f"/api/me/chatbots/{bot['id']}/verify"
+        assert (await c.post(url, headers=h)).status_code == 200
+        r = await c.post(url, headers=h)
+        assert r.status_code == 429 and r.json()["error"].startswith("The site was just checked")
+        monkeypatch.setattr(web, "VERIFY_COOLDOWN_S", 0)
+        assert (await c.post(url, headers=h)).status_code == 200
+
+
+async def test_no_pass_account_cannot_set_up_bots(on):
+    gw, conn, ids, keys = on
+    bot = store.create(conn, gw.cfg, ids["alice"], NEW)
+    conn.execute("DELETE FROM tickets WHERE user_id=?", (ids["alice"],))
+    h = bearer(keys["alice"])
+    msg = "Chatbots run on a pass; get a pass to set one up."
+    async with asgi_client(create_dashboard_app(gw)) as c:
+        base = f"/api/me/chatbots/{bot['id']}"
+        for r in (await c.post("/api/me/chatbots", json=NEW, headers=h), await c.post(base, json={"name": "x"}, headers=h),
+                  await c.post(base + "/verify", headers=h), await c.post(base + "/refresh", headers=h),
+                  await c.post(base + "/enabled", json={"on": True}, headers=h)):
+            assert r.status_code == 403 and r.json()["error"] == msg, r.request.url
+        assert (await c.get("/api/me/chatbots", headers=h)).status_code == 200
+        assert (await c.post(base + "/delete", headers=h)).status_code == 200   # removing one never needs a pass
 
 
 async def test_transcripts_owner_and_admin(on):
@@ -177,6 +220,9 @@ async def test_transcripts_owner_and_admin(on):
         r = (await c.get(base, headers=h)).json()
         assert [x["id"] for x in r["conversations"]] == [cid, old]
         assert [x["id"] for x in (await c.get(base + "?days=7", headers=h)).json()["conversations"]] == [cid]
+        assert (await c.get(base + "?days=0", headers=h)).json()["days"] == 1
+        r = (await c.get(base + "?days=999", headers=h)).json()
+        assert r["days"] == 30 and len(r["conversations"]) == 2
         r = (await c.get(f"{base}/{cid}", headers=h)).json()
         assert [m["text"] for m in r["messages"]] == ["hi", "hello"] and r["conversation"]["page_url"] == SITE + "/a"
         assert (await c.get(f"{base}/{bobs}", headers=h)).status_code == 404   # another bot's conversation
@@ -193,11 +239,18 @@ async def test_transcripts_owner_and_admin(on):
         assert [x["id"] for x in r["conversations"]] == [cid, old]
         assert [m["text"] for m in (await c.get(f"/api/admin/chatbots/{bot['id']}/transcripts/{cid}")).json()["messages"]] == ["hi", "hello"]
         assert (await c.get(f"/api/admin/chatbots/{bot['id']}/transcripts/{bobs}")).status_code == 404
-        assert (await c.post(f"/api/admin/chatbots/{other['id']}/enabled", json={"on": False})).status_code == 200
+        conn.execute("UPDATE chatbots SET enabled=1 WHERE id=?", (other["id"],))
+        r = await c.post(f"/api/admin/chatbots/{other['id']}/enabled", json={"on": True})
+        assert r.status_code == 400 and r.json()["error"] == "Admins can only turn a bot off."
+        r = await c.post(f"/api/admin/chatbots/{other['id']}/enabled", json={"on": False})
+        assert r.status_code == 200 and r.json()["bot"]["enabled"] is False and store.get(conn, other["id"])["enabled"] == 0
+        a = conn.execute("SELECT actor_user_id, action FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        assert (a["actor_user_id"], a["action"]) == (ids["admin"], "chatbot_off")
         assert (await c.post(f"/api/admin/chatbots/{other['id']}/delete")).status_code == 200
         assert (await c.post(f"/api/admin/chatbots/{other['id']}/delete")).status_code == 404
     assert store.get(conn, other["id"]) is None
-    assert conn.execute("SELECT action FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()[0] == "chatbot_delete"
+    a = conn.execute("SELECT actor_user_id, action FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+    assert (a["actor_user_id"], a["action"]) == (ids["admin"], "chatbot_delete")
     async with asgi_client(create_dashboard_app(gw)) as c:
         assert (await c.get(f"/api/admin/chatbots/{bot['id']}/transcripts", headers=h)).status_code == 403
 
@@ -214,3 +267,22 @@ async def test_off_when_disabled(env):  # noqa: F811
     async with admin_client(gw) as c:
         assert (await c.get(f"/api/admin/users/{ids['alice']}/chatbots")).status_code == 404
         assert (await c.post("/api/admin/chatbots/1/delete")).status_code == 404
+
+
+def test_store_errors_read_in_persian(tmp_path):
+    """Every message chatbots.store raises reaches a Persian dashboard translated (exact or by pattern)."""
+    from tests.test_i18n import node
+    msgs = [f"{w} {m}" for w in ("The site address", "An allowed origin")
+            for m in ("is not a valid https address.", "must be an https address with a host.",
+                      "must be just https://host, without a path.", "must be a domain name, not an IP address.")]
+    msgs += ["Name the bot in 1-64 characters.", "Allow 1-5 site origins.", "Instructions may be at most 2000 characters.",
+             "The greeting may be at most 300 characters.", "The color must look like #1a2b3c.",
+             "The model must be a Claude model (claude-...), not a route.", "The pass share must be a number from 5 to 100.",
+             "The pass share must be from 5 to 100 percent.", "The daily message cap must be a whole number from 1 to 10000.",
+             "The daily message cap must be from 1 to 10000.", "Unknown time zone.", "You have 3 bots already; delete one first.",
+             "Verify every allowed origin first: https://a.example, https://b.example.",
+             "The site has not been read yet; wait for a crawl to finish.", "No such bot."]
+    import json as _json
+    out = node(tmp_path, "fa", f"this.out = {_json.dumps(msgs)}.map(errMsg);")
+    assert [m for m, fa in zip(msgs, out) if fa == m] == []
+    assert "Claude Code" not in " ".join(out)
