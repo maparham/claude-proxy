@@ -57,13 +57,24 @@ def build(bot: dict, pages: list[dict], history: list[dict], message: str) -> di
     pages_text = "The site's pages:\n" + "\n".join(
         f'<page url="{_attr(p["url"])}" title="{_attr(p.get("title"))}" lang="{_attr(p.get("lang"))}">'
         f'{_text(p.get("text"))}</page>' for p in _sorted(pages))
-    messages = []
+    # Refused messages leave no reply, so the last turns can begin with a reply or hold two user turns in a row: the
+    # messages start with a user turn and alternate, same-role turns merged into one message's blocks.
+    messages: list[dict] = []
     for h in history[-TURNS:]:
-        text = h["text"] + (" (reply cut off)" if h.get("cut") else "")
-        messages.append({"role": h["role"], "content": [{"type": "text", "text": text}]})
+        if not messages and h["role"] != "user":
+            continue
+        block = {"type": "text", "text": h["text"] + (" (reply cut off)" if h.get("cut") else "")}
+        if messages and messages[-1]["role"] == h["role"]:
+            messages[-1]["content"].append(block)
+        else:
+            messages.append({"role": h["role"], "content": [block]})
     if messages:
         messages[-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
-    messages.append({"role": "user", "content": [{"type": "text", "text": message}]})
+    new = {"type": "text", "text": message}
+    if messages and messages[-1]["role"] == "user":
+        messages[-1]["content"].append(new)
+    else:
+        messages.append({"role": "user", "content": [new]})
     return {
         "model": bot["model"], "max_tokens": MAX_TOKENS, "stream": True,
         "system": [{"type": "text", "text": rules},

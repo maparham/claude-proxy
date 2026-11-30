@@ -502,3 +502,21 @@ def test_chat_listener_keeps_no_addresses(cfg):
     cfg.chatbots.port = 18082
     c = chat_config(cfg, object())
     assert (c.access_log, c.proxy_headers, c.port, c.host) == (False, False, 18082, cfg.listener.host)
+
+
+async def test_bot_deleted_mid_reply(chat_env, caplog):
+    """The owner deletes the bot while a reply streams: its conversation is gone, the reply is not saved, nothing raises."""
+    e = chat_env
+    caplog.set_level("INFO", logger="claude_proxy")
+
+    def reply_after_delete(req):
+        assert store.delete(e.conn, e.bot["id"], e.ids["alice"])
+        return sse_response(model="claude-sonnet-5", text=REPLY)
+
+    e.up.queue.append(reply_after_delete)
+    async with asgi_client(e.app) as c:
+        token = await start(c, e.bot)
+        status, evs = await say(c, e.bot, token)
+    assert status == 200 and evs[-1] == ("done", {"cut": False})
+    assert e.conn.execute("SELECT COUNT(*) FROM chatbot_messages").fetchone()[0] == 0
+    assert "deleted" in caplog.text

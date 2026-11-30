@@ -38,8 +38,32 @@ def test_history_trimmed_to_20():
 
 
 def test_history_cut_turn_marked():
-    msgs = prompt.build(BOT, PAGES, [{"role": "assistant", "text": "part", "cut": True}], "x")["messages"]
-    assert msgs[0]["content"][0]["text"] == "part (reply cut off)"
+    hist = [{"role": "user", "text": "q"}, {"role": "assistant", "text": "part", "cut": True}]
+    msgs = prompt.build(BOT, PAGES, hist, "x")["messages"]
+    assert msgs[1]["content"][0]["text"] == "part (reply cut off)"
+
+
+def test_history_starts_with_a_user_turn():
+    # Refused messages leave no reply, so the last 20 rows can begin with a reply: it is dropped.
+    hist = [{"role": "assistant", "text": "a0"}, {"role": "assistant", "text": "a1"}, {"role": "user", "text": "q"},
+            {"role": "assistant", "text": "a2"}]
+    msgs = prompt.build(BOT, PAGES, hist, "new")["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[0]["content"][0]["text"] == "q"
+    only_replies = prompt.build(BOT, PAGES, [{"role": "assistant", "text": "a"}], "new")["messages"]
+    assert only_replies == [{"role": "user", "content": [{"type": "text", "text": "new"}]}]
+
+
+def test_history_same_role_turns_merged():
+    # A refused message leaves two user turns in a row; the new message may follow a user turn too.
+    hist = [{"role": "user", "text": "q1"}, {"role": "user", "text": "q2"}, {"role": "assistant", "text": "a"},
+            {"role": "user", "text": "q3"}]
+    msgs = prompt.build(BOT, PAGES, hist, "new")["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert [b["text"] for b in msgs[0]["content"]] == ["q1", "q2"]
+    assert [b["text"] for b in msgs[2]["content"]] == ["q3", "new"]
+    assert msgs[2]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in msgs[2]["content"][1]
 
 
 def test_rules_required_points():

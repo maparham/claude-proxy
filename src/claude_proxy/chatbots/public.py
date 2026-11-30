@@ -9,6 +9,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
 import pathlib
 import re
 import time
@@ -21,6 +22,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response, Streami
 from .. import passkeys, turnstile
 from ..app import REJECTED_BY_HEADER, internal_request, read_body, serve
 from . import crawl, gate, prompt, store
+
+logger = logging.getLogger("claude_proxy")
 
 STATIC = pathlib.Path(__file__).resolve().parent / "static"
 BOT_SLOT = "/*BOT*/null"   # in loader.js: replaced by {"id", "panel"}
@@ -352,8 +355,9 @@ def create_chat_app(gw) -> FastAPI:
             try:
                 await upstream.aclose()
             finally:
-                await asyncio.shield(gw.db.run(store.add_message, cid, "assistant", "".join(text), time.time(),
-                                               None, state["cut"]))
+                if not await asyncio.shield(gw.db.run(store.add_message, cid, "assistant", "".join(text), time.time(),
+                                                      None, state["cut"])):
+                    logger.info("chatbot %d: deleted mid-reply; the reply was not saved", bot_id)
 
         async def stream():
             try:

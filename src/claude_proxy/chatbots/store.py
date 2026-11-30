@@ -241,10 +241,15 @@ def start_conversation(conn, bot_id: int, page_url: str, ip_hash: str, now: floa
     return cid
 
 
-def add_message(conn, conversation_id: str, role: str, text: str, now: float, ip_hash: str | None, cut: bool = False) -> None:
-    conn.execute("INSERT INTO chatbot_messages(conversation_id, role, text, at, cut, ip_hash) VALUES(?,?,?,?,?,?)",
-                 (conversation_id, role, text, int(now), 1 if cut else 0, ip_hash))
+def add_message(conn, conversation_id: str, role: str, text: str, now: float, ip_hash: str | None, cut: bool = False) -> bool:
+    """False, saving nothing, when the conversation is gone (its bot deleted mid-reply). One statement checks and
+    inserts, so a delete cannot fall between them."""
+    if not conn.execute("INSERT INTO chatbot_messages(conversation_id, role, text, at, cut, ip_hash) "
+                        "SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM chatbot_conversations WHERE id=?)",
+                        (conversation_id, role, text, int(now), 1 if cut else 0, ip_hash, conversation_id)).rowcount:
+        return False
     conn.execute("UPDATE chatbot_conversations SET messages=messages+1, last_at=? WHERE id=?", (int(now), conversation_id))
+    return True
 
 
 def history(conn, conversation_id: str, turns: int = 20) -> list[dict]:
