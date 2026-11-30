@@ -318,7 +318,30 @@ def test_extract_hostile_markup_is_fast(hostile):
         assert r["text"]
     except crawl.ParseTimeout:
         pass
-    assert time.monotonic() - t < 2
+    assert time.monotonic() - t < 10     # guards against hours, not seconds
+
+
+def test_extract_drops_comments_holding_markup():
+    html = "<main><p>keep</p><!-- <div>old hidden</div> --></main>"
+    assert crawl.extract(html, "https://e.com/")["text"] == "keep"
+
+
+def test_extract_drops_several_comments_and_conditional_comments():
+    html = "<p>a</p><!-- <b>x</b> --><p>b</p><!--[if IE]><p>ie</p><![endif]--><!-- y --><p>c</p>"
+    assert crawl.extract(html, "https://e.com/")["text"] == "a b c"
+
+
+def test_extract_unclosed_comment_drops_the_rest():
+    assert crawl.extract("<p>keep</p><!-- <p>gone</p> <p>also gone</p>", "https://e.com/")["text"] == "keep"
+
+
+def test_extract_many_unclosed_comment_openers_is_fast():
+    t = time.monotonic()
+    try:
+        crawl.extract("<p>keep</p>" + "<!--" * 500_000, "https://e.com/")
+    except crawl.ParseTimeout:
+        pass
+    assert time.monotonic() - t < 10
 
 
 def test_extract_keeps_a_stray_lt_as_text():

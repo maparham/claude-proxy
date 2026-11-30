@@ -103,7 +103,26 @@ class ParseTimeout(Exception):
 _TAG_OR_LT = re.compile(r"(<[A-Za-z/!?][^<>]*>)|<")
 
 
+def _strip_comments(html: str) -> str:
+    # Comments (IE conditional ones too) go first, in one forward pass: neutralising would turn a "<!--" that holds
+    # markup into text. An unclosed "<!--" runs to the end of the input. A lazy regex would be quadratic here.
+    if "<!--" not in html:
+        return html
+    out, i = [], 0
+    while True:
+        j = html.find("<!--", i)
+        if j < 0:
+            out.append(html[i:])
+            return "".join(out)
+        out.append(html[i:j])
+        k = html.find("-->", j + 4)
+        if k < 0:
+            return "".join(out)
+        i = k + 3
+
+
 def _neutralise(html: str) -> str:
+    html = _strip_comments(html)
     return _TAG_OR_LT.sub(lambda m: m.group(1) or "&lt;", html)
 
 
