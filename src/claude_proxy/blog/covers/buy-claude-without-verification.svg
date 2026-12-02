@@ -1,0 +1,9 @@
+<svg class="art" viewBox="0 0 640 160" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<rect class="k" x="150" y="46" width="150" height="94" rx="12"/><rect class="w" x="144" y="40" width="150" height="94" rx="12"/>
+<rect class="c" x="162" y="60" width="28" height="22" rx="5"/><path class="sc" d="M162 71h28M176 60v22"/>
+<rect class="c2" x="162" y="100" width="96" height="8" rx="4"/><rect class="c2" x="162" y="114" width="48" height="6" rx="3"/>
+<path class="s" d="M318 91h40m-12-12 12 12-12 12"/>
+<path class="k" d="M446 34l50 18v34c0 28-22 46-50 56-28-10-50-28-50-56V52z"/><path class="w" d="M440 28l50 18v34c0 28-22 46-50 56-28-10-50-28-50-56V46z"/>
+<circle class="c" cx="440" cy="82" r="26"/><path class="s" d="m428 82 8 8 16-17"/>
+<path class="w2" d="m544 40 4 10 10 4-10 4-4 10-4-10-10-4 10-4z"/><path class="w3" d="m104 100 3 7 7 3-7 3-3 7-3-7-7-3 7-3z"/>
+</svg>
