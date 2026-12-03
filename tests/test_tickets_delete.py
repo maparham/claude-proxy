@@ -86,3 +86,23 @@ async def test_self_delete_forfeits_live_tickets(db, cfg):
     rows = conn.execute("SELECT user_id, user_name, cancelled_at IS NOT NULL FROM tickets WHERE id IN (?,?)",
                         (active["id"], queued["id"])).fetchall()
     assert [tuple(r) for r in rows] == [(None, "bob", 1), (None, "bob", 1)]
+
+
+
+async def test_admin_deletes_a_live_user_with_passes(db, cfg):
+    conn, tcfg_, ids = seeded(db)
+    from argon2 import PasswordHasher
+    conn.execute("UPDATE users SET password_hash=? WHERE id=?", (PasswordHasher().hash(PW), ids["admin"]))
+    cfg.tickets = tcfg_.tickets
+    gw = make_gateway(cfg, conn)
+    bob, _ = dbm.create_user(conn, "bob")
+    now = int(time.time())
+    live(conn, now - 3600)
+    active = tickets.grant(conn, cfg, ids["admin"], user(conn, bob), "lite", "day", "USD", now=now - 3600, terms_version="v1")
+    queued = tickets.grant(conn, cfg, ids["admin"], user(conn, bob), "lite", "day", "USD", now=now - 3600, terms_version="v1")
+    async with admin_client(gw) as c:   # not revoked, passes live: one step all the same
+        r = await c.post(f"/api/admin/users/{bob}/delete", json={"confirm": "bob"})
+    assert r.status_code == 200, r.text
+    assert not conn.execute("SELECT 1 FROM users WHERE id=?", (bob,)).fetchone()
+    rows = conn.execute("SELECT user_id, cancelled_at IS NOT NULL FROM tickets WHERE id IN (?,?)", (active["id"], queued["id"])).fetchall()
+    assert [tuple(r) for r in rows] == [(None, 1), (None, 1)]

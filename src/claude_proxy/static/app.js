@@ -1698,7 +1698,7 @@ function userActions(u) {
     : item("limits", t("users.limits"), "act_limits") + passes + grant + item("rename", t("users.rename"), "act_rename") +
       item("rotate", t("users.rotate"), "act_rotate") + opencode +
       item(u.enabled ? "disable" : "enable", u.enabled ? t("users.disable") : t("users.enable"), `act_${u.enabled ? "disable" : "enable"}`) +
-      item("revoke", t("users.revoke"), "act_revoke", " danger"));
+      item("revoke", t("users.revoke"), "act_revoke", " danger") + item("delete", t("users.delete"), "act_delete", " danger"));
   return `<button type="button" class="btn small row-menu-btn" popovertarget="umenu-${u.id}" aria-haspopup="menu" aria-label="${esc(t("users.actions"))}">⋯</button>
     <div class="row-menu" id="umenu-${u.id}" popover role="menu">${items}</div>`;
 }

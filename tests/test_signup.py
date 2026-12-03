@@ -588,6 +588,20 @@ async def test_a_failed_clerk_delete_still_deletes_the_account(env):
     assert conn.execute("SELECT 1 FROM audit_log WHERE action='clerk_delete_failed'").fetchone()
 
 
+async def test_an_admin_delete_removes_the_clerk_user_too(env):
+    gw, conn, fake = env
+    async with app(gw) as c:
+        uid = (await signed_in(c))["id"]
+    async with app(gw) as c:
+        r = await c.post("/api/login", json={"username": "admin", "password": PW})
+        c.headers["x-csrf-token"] = r.json()["csrf"]
+        name = conn.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone()[0]
+        r = await c.post(f"/api/admin/users/{uid}/delete", json={"confirm": name})
+    assert r.status_code == 200, r.text
+    assert not conn.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone()
+    assert fake.deleted == ["user_1"]
+
+
 async def test_an_admin_cannot_delete_themselves(env):
     gw, conn, _ = env
     async with app(gw) as c:

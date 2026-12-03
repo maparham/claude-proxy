@@ -931,6 +931,31 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         revoked = bool(user.get("machine_key_id")) and db.remove_machine_key(conn, user["id"], user["machine_key_id"], user["id"])
         return {"ok": True, "revoked": revoked}
 
+    async def delete_account(user: dict, actor: int, action: str | None = None) -> int:
+        """Delete an account outright, from any state: what's left of their passes is forfeited (no refund), the key
+        is revoked, the user is deleted (usage kept anonymized) and so is their Clerk sign-in. The email may sign up
+        again, without the one-time credit. Returns how many requests were anonymized."""
+        now = time.time()
+        # Latest first, so cancelling one never moves another forward.
+        for (tid,) in conn.execute(f"SELECT t.id FROM tickets t WHERE t.user_id=? AND t.cancelled_at IS NULL AND {db.TICKET_EFFECTIVE_END}>? "
+                                   "ORDER BY t.starts_at DESC", (user["id"], now)).fetchall():
+            ticket_call(tickets.cancel, conn, cfg, actor, tid)
+        if user["revoked_at"] is None:
+            db.revoke(conn, user["id"], actor)
+        try:
+            n = db.delete_user(conn, user["id"], actor)
+        except ValueError as e:
+            fail(400, str(e))
+        if action:
+            db.audit(conn, actor, action, user["email"] or user["name"])
+        if user["clerk_id"] and verifier is not None:
+            try:
+                await verifier.delete_user(user["clerk_id"])
+            except (clerk.ClerkError, httpx.HTTPError) as e:
+                logger.warning("Clerk user %s not deleted: %s", user["clerk_id"], e)
+                db.audit(conn, actor, "clerk_delete_failed", user["email"] or user["name"], {"clerk_id": user["clerk_id"], "error": str(e)})
+        return n
+
     @app.post("/api/me/delete")
     async def me_delete(request: Request):
         """A user deletes their own account: what's left of their tickets is forfeited, then it goes as an admin's
@@ -941,23 +966,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
             fail(403, "An admin account cannot delete itself.")
         if str((await _json(request)).get("confirm", "")) != user["name"]:
             fail(400, "Type your name to confirm.")
-        now = time.time()
-        # Latest first, so cancelling one never moves another forward.
-        for (tid,) in conn.execute(f"SELECT t.id FROM tickets t WHERE t.user_id=? AND t.cancelled_at IS NULL AND {db.TICKET_EFFECTIVE_END}>? "
-                                   "ORDER BY t.starts_at DESC", (user["id"], now)).fetchall():
-            ticket_call(tickets.cancel, conn, cfg, user["id"], tid)
-        db.revoke(conn, user["id"], user["id"])
-        try:
-            db.delete_user(conn, user["id"], user["id"])
-        except ValueError as e:
-            fail(400, str(e))
-        db.audit(conn, user["id"], "delete_self", user["email"] or user["name"])
-        if user["clerk_id"] and verifier is not None:
-            try:
-                await verifier.delete_user(user["clerk_id"])
-            except (clerk.ClerkError, httpx.HTTPError) as e:
-                logger.warning("Clerk user %s not deleted: %s", user["clerk_id"], e)
-                db.audit(conn, user["id"], "clerk_delete_failed", user["email"] or user["name"], {"clerk_id": user["clerk_id"], "error": str(e)})
+        await delete_account(dict(user), user["id"], "delete_self")
         resp = JSONResponse({"ok": True})
         resp.delete_cookie(COOKIE, path="/")
         return resp
@@ -1584,10 +1593,9 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         if action == "delete":
             if str((await _json(request)).get("confirm", "")) != u["name"]:
                 fail(400, "Type the user's name to confirm.")
-            try:
-                return {"ok": True, "anonymized_requests": db.delete_user(conn, u["id"], actor["id"])}
-            except ValueError as e:
-                fail(400, str(e))
+            if u["id"] == actor["id"]:
+                fail(400, "You cannot delete your own account.")
+            return {"ok": True, "anonymized_requests": await delete_account(dict(u), actor["id"])}
         if action == "ungate":   # also while tickets are off: the way out of "Tickets are paused"
             ticket_call(tickets.ungate, conn, actor["id"], u["id"], end_live=not cfg.tickets.enabled)
             return {"ok": True}

@@ -240,12 +240,11 @@ async def test_status_line_says_when_the_shared_subscription_is_used_up(env):
         assert (await c.get("/api/me/status?format=text", headers=bearer(keys["bob"]))).text == "bob · gateway limit reached\n"
 
 
-async def test_delete_only_revoked_users_and_anonymize_their_history(env):
+async def test_delete_any_user_and_anonymize_their_history(env):
     gw, conn, ids, keys = env
     conn.execute("INSERT INTO limits(user_id, kind, scope, value, unit, updated_at) VALUES(?,?,?,?,?,0)", (ids["bob"], "requests_daily", "*", "5", "count"))
     async with admin_client(gw) as c:
-        assert (await c.post(f"/api/admin/users/{ids['bob']}/delete", json={"confirm": "bob"})).status_code == 400   # not revoked yet
-        assert (await c.post(f"/api/admin/users/{ids['bob']}/revoke")).status_code == 200
+        assert (await c.post(f"/api/admin/users/{ids['admin']}/delete", json={"confirm": "admin"})).status_code == 400   # not yourself
         conn.execute("UPDATE requests SET ip='1.2.3.4' WHERE user_id=?", (ids["bob"],))
         r = await c.post(f"/api/admin/users/{ids['bob']}/delete", json={"confirm": "bob"})
         assert r.status_code == 200 and r.json()["anonymized_requests"] == 1
