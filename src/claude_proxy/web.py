@@ -933,8 +933,9 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
 
     async def delete_account(user: dict, actor: int, action: str | None = None) -> int:
         """Delete an account outright, from any state: what's left of their passes is forfeited (no refund), the key
-        is revoked, the user is deleted (usage kept anonymized) and so is their Clerk sign-in. The email may sign up
-        again, without the one-time credit. Returns how many requests were anonymized."""
+        is revoked, the user is deleted (usage kept anonymized) and so is their Clerk sign-in. Only after `delete_self`
+        may the email sign up again (without the one-time credit); an admin's delete keeps it out. Each step commits on
+        its own, so a delete cut short (e.g. a busy database) is finished by asking again. Returns how many requests were anonymized."""
         now = time.time()
         # Latest first, so cancelling one never moves another forward.
         for (tid,) in conn.execute(f"SELECT t.id FROM tickets t WHERE t.user_id=? AND t.cancelled_at IS NULL AND {db.TICKET_EFFECTIVE_END}>? "

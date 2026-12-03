@@ -1689,7 +1689,7 @@ function userActions(u) {
     (u.routes_prefix ? item("routes_key_remove", t("users.remove_opencode"), "act_routes_key_remove") : "");
   const upgrade = u.limits.some((l) => l.kind === "cost_total") && !u.revoked ? item("upgrade", t("users.upgrade"), "act_upgrade") : "";
   const paused = u.ticket && u.ticket.paused;
-  const ungate = u.ticket && u.ticket.gated && (!u.ticket.live || paused) && (!u.revoked || paused)   // revoked: the only way to end a ticket before deleting
+  const ungate = u.ticket && u.ticket.gated && (!u.ticket.live || paused) && (!u.revoked || paused)   // revoked: ends a paused ticket
     ? item("ungate", t("users.ungate"), paused ? "act_ungate_paused" : "act_ungate") : "";
   const passes = item("passes", t("users.passes"), "act_passes");
   const grant = S.tickets && S.tickets.enabled && !u.revoked && u.enabled ? item("grant", t("users.grant"), "act_grant") + item("trial", t("users.trial"), "act_trial") : "";
