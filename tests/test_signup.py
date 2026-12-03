@@ -545,17 +545,19 @@ async def test_an_admins_computer_key_is_not_an_admin(env):
         assert (await c.get("/api/session")).json()["user"]["role"] == "user"
 
 
-async def test_a_deleted_account_cannot_sign_up_again(env):
+async def test_a_revoked_account_cannot_sign_in_but_a_deleted_one_signs_up_again(env):
     gw, conn, _ = env
     from claude_proxy.db import delete_user, revoke
     async with app(gw) as c:
         uid = (await signed_in(c))["id"]
     revoke(conn, uid)
+    async with app(gw) as c:   # revoked, not deleted: kept out
+        r = await c.post("/api/login/clerk", json={"token": jwt(claims())})
+    assert r.status_code == 403
     delete_user(conn, uid)
     async with app(gw) as c:
-        r = await c.post("/api/login/clerk", json={"token": jwt(claims())})
-    assert r.status_code == 403 and "removed" in r.json()["error"]
-    assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+        new = (await signed_in(c))["id"]
+    assert new != uid and conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 2
 
 
 async def test_a_user_deletes_their_own_account(env):
@@ -622,14 +624,14 @@ async def test_a_self_deleted_email_signs_up_again(env):
         uid = (await signed_in(c, "user_9"))["id"]
     row = conn.execute("SELECT kind, value FROM limits WHERE user_id=?", (uid,)).fetchone()
     assert tuple(row) == ("cost_total", "0")
-    # removed by the admin this time: blocked, as any admin-removed account
-    from claude_proxy.db import delete_user, revoke
-    revoke(conn, uid)
-    delete_user(conn, uid)
+    # removed by the admin this time: may sign up again all the same
+    async with app(gw) as c:
+        r = await c.post("/api/login", json={"username": "admin", "password": PW})
+        c.headers["x-csrf-token"] = r.json()["csrf"]
+        assert (await c.post(f"/api/admin/users/{uid}/delete", json={"confirm": "new@example.com"})).status_code == 200
     fake.users["user_10"] = ("new@example.com", "verified")
     async with app(gw) as c:
-        r = await c.post("/api/login/clerk", json={"token": jwt(claims("user_10"))})
-    assert r.status_code == 403 and "removed" in r.json()["error"]
+        assert (await signed_in(c, "user_10"))["id"] != uid
 
 
 async def test_the_authorize_page_shows_where_the_request_came_from(env):

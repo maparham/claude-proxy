@@ -392,12 +392,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
             return conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
         if not cfg.signup.enabled:
             fail(403, "Sign-ups are closed. Ask the gateway admin for an account.")
-        # A deleted account's email stays in the audit log. Someone who deleted their own account (their latest entry)
-        # may come back; one the admin removed may not.
-        last = conn.execute("SELECT action FROM audit_log WHERE action IN ('signup', 'delete_self') AND lower(target)=? "
-                            "ORDER BY id DESC LIMIT 1", (email,)).fetchone()
-        if last is not None and last["action"] == "signup":
-            fail(403, "This account was removed. Ask the gateway admin.")
+        # A deleted account's email may sign up again, whoever deleted it; to keep someone out, revoke without deleting.
         if conn.execute("SELECT 1 FROM users WHERE lower(name)=?", (email,)).fetchone():
             fail(409, f"The name {email} is taken. Ask the gateway admin.")
         conn.execute("BEGIN IMMEDIATE")
@@ -933,8 +928,8 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
 
     async def delete_account(user: dict, actor: int, action: str | None = None) -> int:
         """Delete an account outright, from any state: what's left of their passes is forfeited (no refund), the key
-        is revoked, the user is deleted (usage kept anonymized) and so is their Clerk sign-in. Only after `delete_self`
-        may the email sign up again (without the one-time credit); an admin's delete keeps it out. Each step commits on
+        is revoked, the user is deleted (usage kept anonymized) and so is their Clerk sign-in. The email may sign up
+        again, as a new account. Each step commits on
         its own, so a delete cut short (e.g. a busy database) is finished by asking again. Returns how many requests were anonymized."""
         now = time.time()
         # Latest first, so cancelling one never moves another forward.
