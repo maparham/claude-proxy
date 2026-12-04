@@ -444,10 +444,11 @@ function meter(pct, at) {
 function partUse(w, resets) {
   const cur = w.weeks.findIndex((x) => x.state === "current");
   const rel = resets.map((r) => (r > Date.now() / 1000 ? t("ov.in_d", { d: fmtDur(r - Date.now() / 1000 - (S.tkSkew || 0)) }) : ""));
-  // An ended part reads as ended (full: what it left is gone), the part in use its percent, a future one nothing.
+  // An ended part reads as ended, the part in use its percent, a future one nothing. An ended part is drawn unfilled:
+  // its 100% (what it left is gone) drawn solid read as all of it used (2026-12-04).
   const labels = w.weeks.map((x) => (x.state === "past" ? t("lim.part_ended")
     : x.state === "current" ? t("lim.used_pct", { v: nf0.format(Math.floor(x.pct)) }) : ""));
-  return { pcts: w.weeks.map((x) => x.pct), cur, labels, resets, rel };
+  return { pcts: w.weeks.map((x) => (x.state === "past" ? 0 : x.pct)), cur, labels, resets, rel };
 }
 const passParts = (l) => (l.weeks && l.weeks.weeks.length > 1 ? l.weeks : null);   // a pass in several parts
 // The figure a limit row writes on its meter instead of in its text: a pass in parts, its whole use (its meter colours
