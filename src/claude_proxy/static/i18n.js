@@ -237,6 +237,7 @@ const I18N = {
     "lim.resets_in_only": "resets in {d}",
     "lim.not_measured": "not measured right now",
     "lim.used_pct": "{v}% used",
+    "lim.part_ended": "Ended",
     "lim.pct": "{v}%",
     "lim.pass_left": "expires in {left}",
     "lim.back_in": "back in {d}",
@@ -1659,6 +1660,7 @@ const I18N = {
     "lim.resets_in_only": "{d} مانده تا ریست",
     "lim.not_measured": "فعلاً سنجیده نمی‌شود",
     "lim.used_pct": "{v}٪ مصرف‌شده",
+    "lim.part_ended": "تمام شده",
     "lim.pct": "{v}٪",
     "lim.pass_left": "{left} مانده تا انقضا",
     "lim.back_in": "{d} دیگر دوباره قابل استفاده",
@@ -2893,8 +2895,8 @@ function trialLen(min) {
 // date: that is the account's, not the buyer's. Several pieces are also drawn as a bar, each segment as long as its
 // share, labelled with its name and percent (a narrow one with the percent only, a sliver with neither), with only
 // the ticket's start and end marked with their date and time. `tail`: text that follows the sentence, before the bar. `use` (a running pass's,
-// {pcts, cur, label, resets}): each piece's use in percent filled into its segment, `label` written in the segment in
-// use, and each split marked with its time (`resets`), a split near an end with its time a row lower.
+// {pcts, cur, labels, resets}): each piece's use in percent filled into its segment, its `labels` entry written in it
+// (the part in use's percent, an ended part's "ended"), and each split marked with its time (`resets`), a split near an end with its time a row lower.
 // The order terms' first line: when the pass starts and how long it lasts, never a date (the start is the approval,
 // so any date is a guess; `after`: queued behind the buyer's current passes), then the split, else (no quota data)
 // for anything longer than a day the general line.
@@ -2920,8 +2922,9 @@ function splitTerms(ws, len, days, use, tail = "") {
     if (!use) return "";
     const f = Math.min(100, Math.max(0, use.pcts[i] || 0));
     // Past the fill's end, or inside it, end-aligned, once it nears the segment's end; none in a segment too narrow for it.
-    const text = i !== use.cur || parts[i] < 0.15 ? "" : f > 70 ? `<q class="in" style="inset-inline-end:calc(${(100 - f).toFixed(1)}% + 6px)">${use.label}</q>`
-      : `<q style="inset-inline-start:calc(${f.toFixed(1)}% + 6px)">${use.label}</q>`;
+    const l = use.labels[i];
+    const text = !l || parts[i] < 0.15 ? "" : f > 70 ? `<q class="in" style="inset-inline-end:calc(${(100 - f).toFixed(1)}% + 6px)">${l}</q>`
+      : `<q style="inset-inline-start:calc(${f.toFixed(1)}% + 6px)">${l}</q>`;
     return `<u style="width:${f.toFixed(1)}%"></u>${text}`;
   };
   const bar = parts.map((v, i) => `<span style="flex-grow:${v}"><b>${label(v, i)}</b><i style="--c:var(--s${i % 5 + 1})">${fill(i)}</i></span>`).join("");
