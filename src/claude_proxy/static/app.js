@@ -677,7 +677,7 @@ async function subscriptionDialog() {
 }
 $("#util-pill").onclick = () => subscriptionDialog().catch(() => {});
 
-// The header's subscription picker (admin, two or more accounts): each account's label, plan and health. The choice is
+// The header's subscription picker (admin, two or more accounts): each account's email (else its label), plan and health. The choice is
 // kept in this browser; one no longer linked falls back to the first account.
 function setAccounts(list) {
   S.accounts = list || [];
@@ -686,7 +686,7 @@ function setAccounts(list) {
   S.acct = S.accounts.some((a) => a.account === kept) ? kept : S.accounts[0]?.account ?? null;
   const wrap = $("#acct-wrap"), sel = $("#acct-pick");
   wrap.hidden = S.accounts.length < 2;
-  const opts = S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === S.acct ? " selected" : ""}>${esc(t(a.healthy ? "acct.pick_opt" : "acct.pick_opt_down", { label: a.label, plan: planLabel(a.plan) }))}</option>`).join("");
+  const opts = S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === S.acct ? " selected" : ""}>${esc(t(a.healthy ? "acct.pick_opt" : "acct.pick_opt_down", { label: a.email || a.label, plan: planLabel(a.plan) }))}</option>`).join("");
   if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }   // the minute's refresh leaves an open list alone when nothing changed
   sel.value = S.acct ?? "";
   const cur = S.accounts.find((a) => a.account === S.acct);

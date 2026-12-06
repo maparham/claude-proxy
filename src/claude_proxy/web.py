@@ -434,7 +434,8 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
             # The header's account picker: every linked account, its plan and whether it serves and sells.
             linked = list_accounts(conn)
             states = {r["account"]: credential(r["account"]) for r in linked}
-            out["accounts"] = [{"account": r["account"], "label": r["label"] or r["account"], "plan": plans.plan(conn, r["account"]),
+            out["accounts"] = [{"account": r["account"], "label": r["label"] or r["account"], "email": r["email"],
+                                "plan": plans.plan(conn, r["account"]),
                                 "healthy": states[r["account"]].healthy, "sells": plans.sells(conn, r["account"])} for r in linked]
             # The credential pill: healthy only when every account is (as /health), each account's detail beside it.
             out["credential"] = {"healthy": gw.healthy(),

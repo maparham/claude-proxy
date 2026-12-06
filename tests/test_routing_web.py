@@ -218,7 +218,7 @@ async def test_session_lists_accounts_and_admin_status(selling):
     async with admin_client(gw) as c:
         s = (await c.get("/api/session")).json()
         assert [(a["account"], a["plan"], a["sells"]) for a in s["accounts"]] == [(A, "max_20x", None), (B, "pro", None)]
-        assert set(s["accounts"][0]) == {"account", "label", "plan", "healthy", "sells"}
+        assert set(s["accounts"][0]) == {"account", "label", "email", "plan", "healthy", "sells"}
         assert s["credential"]["healthy"] is True and set(s["credential"]["accounts"]) == {A, B}
         assert (await c.get("/api/session?account=zz")).status_code == 404
         st = (await c.get("/api/me/status")).json()
