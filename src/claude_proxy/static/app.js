@@ -149,7 +149,9 @@ const USER_SPANS = /^\/api\/(overview|series|models|heatmap|sessions|errors|requ
 const withAccount = (path) => (S.acct && isAdmin() && PER_ACCOUNT.test(path) && !(S.tab === "user" && USER_SPANS.test(path)) && !/[?&]account=/.test(path)
   ? `${path}${path.includes("?") ? "&" : "?"}account=${encodeURIComponent(S.acct)}` : path);
 // An account's name for the admin: its label, else its slug.
-const acctLabel = (slug) => (S.accounts || []).find((a) => a.account === slug)?.label || slug;
+// An account as the dashboard names it: its email, else its label, else its slug.
+const acctName = (a) => a.email || a.label || a.account;
+const acctLabel = (slug) => { const a = (S.accounts || []).find((x) => x.account === slug); return a ? acctName(a) : slug; };
 const planLabel = (p) => (p ? t(`plan.${p}`) : t("plan.unknown"));
 const manyAccounts = () => isAdmin() && (S.accounts || []).length > 1;
 
@@ -686,7 +688,7 @@ function setAccounts(list) {
   S.acct = S.accounts.some((a) => a.account === kept) ? kept : S.accounts[0]?.account ?? null;
   const wrap = $("#acct-wrap"), sel = $("#acct-pick");
   wrap.hidden = S.accounts.length < 2;
-  const opts = S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === S.acct ? " selected" : ""}>${esc(t(a.healthy ? "acct.pick_opt" : "acct.pick_opt_down", { label: a.email || a.label, plan: planLabel(a.plan) }))}</option>`).join("");
+  const opts = S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === S.acct ? " selected" : ""}>${esc(t(a.healthy ? "acct.pick_opt" : "acct.pick_opt_down", { label: acctName(a), plan: planLabel(a.plan) }))}</option>`).join("");
   if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }   // the minute's refresh leaves an open list alone when nothing changed
   sel.value = S.acct ?? "";
   const cur = S.accounts.find((a) => a.account === S.acct);
@@ -1635,7 +1637,7 @@ function userRow(u) {
   // In Claude Pro weeks over every subscription: small numbers, so three decimals.
   const share = (b) => (u.share[b] == null ? "—" : new Intl.NumberFormat(LOC, { maximumFractionDigits: 3 }).format(u.share[b]));
   // The subscription the user's requests go to off a pass; one not linked any more reads as none picked.
-  const acct = manyAccounts() ? `<td><select class="small" data-uacct="${u.id}" data-prev="${esc(S.accounts.some((a) => a.account === u.account) ? u.account : "")}" aria-label="${esc(t("users.account_col"))}">${S.accounts.some((a) => a.account === u.account) ? "" : `<option value="" selected>—</option>`}${S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === u.account ? " selected" : ""}>${esc(a.label)}</option>`).join("")}</select></td>` : "";
+  const acct = manyAccounts() ? `<td><select class="small" data-uacct="${u.id}" data-prev="${esc(S.accounts.some((a) => a.account === u.account) ? u.account : "")}" aria-label="${esc(t("users.account_col"))}">${S.accounts.some((a) => a.account === u.account) ? "" : `<option value="" selected>—</option>`}${S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === u.account ? " selected" : ""}>${esc(acctName(a))}</option>`).join("")}</select></td>` : "";
   return `<tr class="clickable" data-user="${u.id}">
     <td><span class="dot" style="background:${colorFor("user", u.name)};margin-inline-end:6px"></span><a class="user-link" href="#user/${u.id}"><b>${bdi(u.name)}</b></a> ${u.role === "admin" ? `<span class="badge">${t("users.admin")}</span>` : ""} ${state}${u.ticket && u.ticket.paused && u.ticket.gated ? `<span class="badge">${t("users.tickets_paused")}</span>` : u.ticket && u.ticket.live ? `<span class="badge">${u.ticket.current ? t("users.ticket") : t("users.ticket_queued")}</span>` : u.ticket && u.ticket.gated ? `<span class="badge">${t("users.ticket_ended")}</span>` : ""}${tipH("", `<span class="tip-line">${t("sess.key")}: <code>${esc(u.prefix)}…</code></span>${u.routes_prefix ? `<span class="tip-line">OpenCode: <code>${esc(u.routes_prefix)}…</code></span>` : ""}`)}</td>
     ${cell("24h")}${cell("7d")}${cell("30d")}
@@ -1999,7 +2001,7 @@ function moveDialog(tk) {
     <p class="sub">${t("tk.move_sub")}</p>
     <p class="muted">${t("tk.move_from", { label: bdi(acctLabel(tk.account)), share: fmtShare(tk.share_pct), share5h: fmtShare(tk.share_5h_pct ?? tk.share_pct) })}</p>
     <form id="f-move" class="form-grid">
-      <label>${t("tk.move_to")}<select name="account">${others.map((a) => `<option value="${esc(a.account)}">${esc(t("acct.pick_opt", { label: a.label, plan: planLabel(a.plan) }))}</option>`).join("")}</select></label>
+      <label>${t("tk.move_to")}<select name="account">${others.map((a) => `<option value="${esc(a.account)}">${esc(t("acct.pick_opt", { label: acctName(a), plan: planLabel(a.plan) }))}</option>`).join("")}</select></label>
       <div id="move-preview" class="grant-sum wide" aria-live="polite">…</div>
       <div class="error wide" id="move-err"></div>
       <div class="dialog-actions wide"><button class="btn" type="button" data-close>${t("app.cancel")}</button>
