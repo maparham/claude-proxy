@@ -1526,7 +1526,7 @@ function quotaBar(q) {
     : t("quota.seg_user", { name: bdi(k), v: pts(v) });
   return `<div style="margin-bottom:16px">
     <div style="display:flex;justify-content:space-between;align-items:baseline"><span><b>${tipT(name, `bucket:${q.bucket}`)}</b>
-      <span style="font-size:22px;font-weight:650;margin-inline-start:8px">${fmtPct(q.utilization_pct)}</span></span>
+      <span style="font-size:22px;font-weight:650;margin-inline-start:8px${q.utilization_pct >= 100 ? ";color:var(--critical-text)" : ""}">${fmtPct(q.utilization_pct)}</span></span>
       <span class="muted">${esc(resets)}${q.stale ? ` · ${tipT(t("quota.stale"), "stale")}` : ""}</span></div>
     <div class="stack" role="img" aria-label="${esc(t("quota.aria", { bucket: name, pct: fmtPct(q.utilization_pct) }))}">
       ${segs.map(([k, v]) => `<span${tipAttr(tip(k, v))} style="width:${v}%;background:${colorFor("user", k)}"></span>`).join("")}
