@@ -1452,6 +1452,29 @@ def test_gclaude_starts_on_the_relay_the_dashboard_names_when_the_gateway_does_n
     assert r.stdout.strip() == "claude started -p hi" and not relay.exists()
 
 
+def test_gclaude_url_points_one_start_at_another_gateway_url(stub, home):
+    """`gclaude --url URL` starts this one session on URL: it becomes the --settings Claude Code gets (which outranks
+    settings.json and the relay); settings.json is left as it was."""
+    stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"
+    assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
+    gdir, _, launcher = gc_paths(home)
+    before = (gdir / "settings.json").read_text()
+    stub.health = 502   # the relay would be used, but --url wins
+    want = json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://other.example.com"}})
+    for args in (["--url", "https://other.example.com/"], ["-p", "hi", "--url=https://other.example.com"]):
+        r = run_gclaude(home, launcher, *args)
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip().startswith(f"claude started --settings {want}"), r.stdout
+        assert "--url" not in r.stdout
+    assert "-p hi" in r.stdout
+    r = run_gclaude(home, launcher, "-p", "--", "--url", "x")   # after --, it is Claude Code's (a prompt here)
+    assert r.stdout.strip() == f"claude started --settings {gdir / 'fallback-settings.json'} -p -- --url x", r.stderr
+    for bad in (["--url"], ["--url", "ftp://x"], ["--url", "https://a.com/\"x"]):
+        r = run_gclaude(home, launcher, *bad)
+        assert r.returncode == 2 and "claude started" not in r.stdout and "--url" in r.stderr, (bad, r.stdout)
+    assert (gdir / "settings.json").read_text() == before
+
+
 def test_gclaude_knows_the_relay_from_the_install_so_its_first_start_can_use_it(stub, home):
     """Right after an install from Iran the gateway can stall; the first start must not wait for a second one."""
     stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"

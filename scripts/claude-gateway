@@ -709,6 +709,26 @@ if mode == "on":
                 "fi\n"
                 'if [ "$code" = 200 ] && [ "$models" != /dev/null ]; then "$gw" models --gclaude "$models" >/dev/null 2>&1; fi\n'
                 '[ "$models" = /dev/null ] || rm -f "$models"\n'
+                "# gclaude --url URL (or --url=URL): this start on URL, passed as settings of its own, so the relay below stays\n"
+                "# out of it and settings.json is not changed. After --, every argument is Claude Code's.\n"
+                "url= seen= rest= n=$#\n"
+                'while [ "$n" -gt 0 ]; do\n'
+                '  a=$1; shift; n=$((n - 1))\n'
+                '  if [ -n "$rest" ]; then set -- "$@" "$a"; continue; fi\n'
+                '  case $a in\n'
+                '    --) rest=1; set -- "$@" "$a" ;;\n'
+                '    --url) seen=1; [ "$n" -gt 0 ] && { url=$1; shift; n=$((n - 1)); } ;;\n'
+                '    --url=*) seen=1; url=${a#--url=} ;;\n'
+                '    *) set -- "$@" "$a" ;;\n'
+                '  esac\n'
+                'done\n'
+                'if [ -n "$seen" ]; then\n'
+                '  url=${url%/}\n'
+                '  case $url in http://?*|https://?*) ;; *) url= ;; esac\n'
+                '  case ${url#*://} in *[!A-Za-z0-9.:/_-]*) url= ;; esac\n'
+                "  [ -n \"$url\" ] || { echo 'gclaude: --url needs a URL such as https://claude.rahkar.pro' >&2; exit 2; }\n"
+                '  set -- --settings "{\\"env\\": {\\"ANTHROPIC_BASE_URL\\": \\"$url\\"}}" "$@"\n'
+                "fi\n"
                 "# Use the relay when the probe failed, unless an argument names settings of its own. Its --settings outranks\n"
                 "# settings.json, which an ANTHROPIC_BASE_URL in the environment would not. The resume hint then repeats it, so\n"
                 "# the hint below is left as Claude Code prints it.\n"

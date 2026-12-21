@@ -74,6 +74,8 @@ If your machine has no Claude login of its own, you can instead point plain `cla
 - **`gclaude update`** updates the gateway client and gclaude's setup, then Claude Code itself.
 - **Dashboard**: `https://dash.rahkar.pro/dashboard` shows your own requests, sessions, usage and computers.
 - **Terminal**: `gclaude status` shows the gateway, your account and your limits.
+- **Another gateway URL for one session** (macOS/Linux): `gclaude --url https://claude-ir.rahkar.pro`; your settings
+  stay as they are.
 
 ## Updating and removing
 
