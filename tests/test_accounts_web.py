@@ -120,7 +120,7 @@ async def test_accounts_list_has_plans(env):
         b = rows["b"]
         assert (b["plan"], b["plan_detected"], b["plan_override"], b["sells"]) == ("pro", "max_20x", "pro", None)
         assert b["rate_limit_tier"] == "default_claude_max_20x" and b["factor"] == {"7d": 1.0, "5h": 1.0}
-        assert b["assigned_users"] == 1 and b["running_passes"] == 0 and b["queued_passes"] == 0
+        assert "assigned_users" not in b and b["running_passes"] == 0 and b["queued_passes"] == 0
         assert b["pending_change"] is None
         assert (rows["c"]["plan"], rows["c"]["plan_detected"], rows["c"]["sells"], rows["c"]["factor"]) == \
             (None, None, "plan_unknown", None)

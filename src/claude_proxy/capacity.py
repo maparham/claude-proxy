@@ -484,7 +484,7 @@ def summary(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> 
     later = {w: v for w, v in ctx.sold.items() if ws is not None and ws < w < now + 30 * DAY}
     peak = max(later.items(), key=lambda kv: kv[1]) if later else None
     five = tickets.steps(conn, account, now, now + 30 * DAY)
-    # Hand-set weekly shares are measured on the user's assigned account (limits._share_state): those on this one.
+    # Hand-set weekly shares are measured on the account serving pass-less requests (limits._share_state): those on this one.
     hand = sum(float(r["value"]) for r in conn.execute("SELECT l.user_id, l.value FROM limits l JOIN users u ON u.id=l.user_id "
                                                        "WHERE l.kind='share_7d' AND u.account=?", (account,))
                if not limits._gated(conn, cfg, r["user_id"]))

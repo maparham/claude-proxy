@@ -80,11 +80,6 @@ async def finish(conn: sqlite3.Connection, cfg, http: httpx.AsyncClient, pasted:
         raise LoginError("This subscription was just linked under another account.") from None
     db.audit(conn, actor_id, "login", f"oauth:{account}",
              {"email": record.get("account"), "scope": record.get("scope")})
-    # Users made before any account was linked (`init`'s admin on a fresh install) would be refused with no_account
-    # forever: each gets the account with the most free room now.
-    from . import placement   # here, not at the top: placement imports capacity, which needs the whole ticket stack
-    for (uid,) in conn.execute("SELECT id FROM users WHERE account IS NULL AND revoked_at IS NULL").fetchall():
-        placement.assign(conn, cfg, uid, time.time())
     return record
 
 
@@ -98,15 +93,12 @@ def remove_account(conn: sqlite3.Connection, account: str, actor_id: int | None 
         raise LoginError(f"No subscription account {account!r}.")
     if conn.execute("SELECT COUNT(*) FROM credentials WHERE backend='oauth'").fetchone()[0] <= 1:
         raise LoginError(f"Refusing to remove {account!r}: it is the last linked subscription account.")
-    # Its passes and users are served from it alone (routing.account_for): unlinked, they would be refused.
+    # Its passes are served from it alone (routing.account_for): unlinked, they would be refused.
     n = conn.execute(f"SELECT COUNT(*) FROM tickets t WHERE t.account=? AND t.cancelled_at IS NULL "
                      f"AND {db.TICKET_EFFECTIVE_END}>?", (account, time.time())).fetchone()[0]
     if n:
         raise LoginError(f"Refusing to remove '{account}': it has {n} running or queued passes; move them first.")
-    n = conn.execute("SELECT COUNT(*) FROM users WHERE account=?", (account,)).fetchone()[0]
-    if n:
-        raise LoginError(f"Refusing to remove '{account}': {n} users are assigned to it; "
-                         f"assign them another subscription first.")
+    conn.execute("UPDATE users SET account=NULL WHERE account=?", (account,))   # admins' picks: re-made on their next request
     conn.execute("DELETE FROM settings WHERE key=?", (pending_key(account),))
     conn.execute("DELETE FROM credentials WHERE backend='oauth' AND account=?", (account,))
     db.audit(conn, actor_id, "account_remove", f"oauth:{account}")

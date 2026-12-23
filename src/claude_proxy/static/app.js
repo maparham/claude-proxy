@@ -178,7 +178,7 @@ let pageStale = false;
 const TIPS = Object.fromEntries(["login_key", "requests", "weighted", "raw", "cost", "active_users", "burn_rate", "quota", "bucket:5h", "bucket:7d", "share", "unattributed", "stale", "exhaustion", "served", "share_col", "passes_col", "limits_col", "gclaude_version", "key_prefix", "act_limits", "act_passes", "act_grant", "act_rename", "act_upgrade", "act_rotate", "act_routes_key", "act_routes_key_remove", "act_disable", "act_enable", "act_revoke", "act_delete", "role", "scope", "kind", "unit", "value", "split:provider", "metric:weighted", "metric:raw", "metric:cost_usd", "metric:requests", "reported", "provider_sub", "provider_own", "cache_ratio", "recent_requests", "session", "sess_user", "sess_started", "sess_duration", "sess_requests", "sess_weighted", "sess_cost", "sess_models", "sess_prompts", "act_ungate", "act_ungate_paused", "act_ticket_cancel", "act_ticket_bonus", "capacity_sold", "capacity_util", "seg_used", "seg_reserved", "week_col", "seg_margin", "seg_free", "seg_headroom", "sold_out_vs_queued", "rate", "source:all", "source:cli", "source:apps", "pay_mode", "mail_server", "pr_tier", "pr_size", "pr_size_5h", "pr_recommended",
   "act_trial", "trial_enabled", "trial_duration", "trial_valid", "trial_tier", "trial_size", "trial_size_5h", "trial_cap", "trial_follow_pct", "trial_follow_days",
   "ref_enabled", "ref_friend_pct", "ref_unit_pct", "ref_max_held", "ref_max_per_month", "ref_unit_days", "ref_approval", "ref_account_cost_usd", "ref_fee_pct",
-  "acct_plan", "acct_selling", "acct_passes", "acct_users", "plan_factors", "user_account", "grant_account", "act_ticket_move",
+  "acct_plan", "acct_selling", "acct_passes", "plan_factors", "grant_account", "act_ticket_move",
   "cb_pages_tokens", "cb_today", "cb_use", "cb_refusal", "cb_site_url", "cb_origins", "cb_instructions", "cb_model", "cb_cap_pct", "cb_daily_cap", "cb_ownership", "cb_content", "cb_privacy", "cb_try", "cb_transcripts"].map((k) => [k, t(`tip.${k}`)]));
 const KIND_TIPS = Object.fromEntries(["requests_minute", "tokens_minute", "tokens_5h", "requests_daily", "tokens_daily", "tokens_weekly", "requests_monthly", "tokens_monthly", "cost_daily", "cost_monthly", "cost_total", "share_5h", "share_7d", "allowed_models"].map((k) => [k, t(`kind.${k}`)]));
 const KIND_NOTE = { window: t("kindnote.window"), share: t("kindnote.share") };
@@ -1598,16 +1598,12 @@ async function renderUsers(main) {
     <p class="lede">${t("users.lede", { share: tipT(t("users.est_share"), "share") })}</p>
     <div class="controls"><button class="btn primary" id="add-user">${t("users.add")}</button></div>
     <div class="card table-wrap"><table class="data"><thead><tr>
-      <th>${t("app.user")}${tipI("key_prefix", t("users.about_prefix"))}</th><th class="r">${t("range.1d")}</th><th class="r">${t("range.7d")}</th><th class="r">${t("range.30d")}</th><th class="r">${t("users.share_col")}${tipI("share_col")}</th><th class="r">${t("users.passes_col")}${tipI("passes_col")}</th>${manyAccounts() ? `<th>${t("users.account_col")}${tipI("user_account")}</th>` : ""}<th>${t("users.limits")}${tipI("limits_col")}</th><th>${t("users.last_request")}</th><th></th></tr></thead>
+      <th>${t("app.user")}${tipI("key_prefix", t("users.about_prefix"))}</th><th class="r">${t("range.1d")}</th><th class="r">${t("range.7d")}</th><th class="r">${t("range.30d")}</th><th class="r">${t("users.share_col")}${tipI("share_col")}</th><th class="r">${t("users.passes_col")}${tipI("passes_col")}</th><th>${t("users.limits")}${tipI("limits_col")}</th><th>${t("users.last_request")}</th><th></th></tr></thead>
       <tbody>${users.map(userRow).join("")}</tbody></table></div>
     <p class="muted" style="font-size:12px;margin-top:8px">${t("users.foot")}</p>
   </section>`;
   $("#add-user").onclick = addUserDialog;
   wireUserActions(main, users);
-  main.querySelectorAll("[data-uacct]").forEach((sel) => (sel.onchange = async () => {
-    try { await api(`/api/admin/users/${sel.dataset.uacct}/account`, { method: "PUT", body: { account: sel.value } }); render(); }
-    catch (e) { sel.value = sel.dataset.prev ?? ""; alertInline(e.message); }   // not reassigned: show the account it still has
-  }));
   // A click anywhere on a row, except its buttons, links, selects and tips, opens that user's page.
   main.querySelectorAll("tr[data-user]").forEach((tr) => tr.addEventListener("click", (e) => {
     if (!e.target.closest("button, a, select, [data-tip], [data-tip-html], [popover]")) location.hash = `user/${tr.dataset.user}`;
@@ -1636,13 +1632,11 @@ function userRow(u) {
   const cell = (k) => `<td class="r">${tipLine(fmtNum(u.usage[k].weighted), `${t("models.m_cost")}: ${fmtUsd(u.usage[k].cost_usd)}`)}</td>`;
   // In Claude Pro weeks over every subscription: small numbers, so three decimals.
   const share = (b) => (u.share[b] == null ? "—" : new Intl.NumberFormat(LOC, { maximumFractionDigits: 3 }).format(u.share[b]));
-  // The subscription the user's requests go to off a pass; one not linked any more reads as none picked.
-  const acct = manyAccounts() ? `<td><select class="small" data-uacct="${u.id}" data-prev="${esc(S.accounts.some((a) => a.account === u.account) ? u.account : "")}" aria-label="${esc(t("users.account_col"))}">${S.accounts.some((a) => a.account === u.account) ? "" : `<option value="" selected>—</option>`}${S.accounts.map((a) => `<option value="${esc(a.account)}"${a.account === u.account ? " selected" : ""}>${esc(acctName(a))}</option>`).join("")}</select></td>` : "";
   return `<tr class="clickable" data-user="${u.id}">
     <td><span class="dot" style="background:${colorFor("user", u.name)};margin-inline-end:6px"></span><a class="user-link" href="#user/${u.id}"><b>${bdi(u.name)}</b></a> ${u.role === "admin" ? `<span class="badge">${t("users.admin")}</span>` : ""} ${state}${u.ticket && u.ticket.paused && u.ticket.gated ? `<span class="badge">${t("users.tickets_paused")}</span>` : u.ticket && u.ticket.live ? `<span class="badge">${u.ticket.current ? t("users.ticket") : t("users.ticket_queued")}</span>` : u.ticket && u.ticket.gated ? `<span class="badge">${t("users.ticket_ended")}</span>` : ""}${tipH("", `<span class="tip-line">${t("sess.key")}: <code>${esc(u.prefix)}…</code></span>${u.routes_prefix ? `<span class="tip-line">OpenCode: <code>${esc(u.routes_prefix)}…</code></span>` : ""}`)}</td>
     ${cell("24h")}${cell("7d")}${cell("30d")}
     <td class="r">${share("5h")} / ${share("7d")}</td>
-    <td class="r nowrap">${u.passes.active + u.passes.used_up + u.passes.expired ? `${fmtNum(u.passes.active)} / ${fmtNum(u.passes.used_up)} / ${fmtNum(u.passes.expired)}` : "—"}</td>${acct}
+    <td class="r nowrap">${u.passes.active + u.passes.used_up + u.passes.expired ? `${fmtNum(u.passes.active)} / ${fmtNum(u.passes.used_up)} / ${fmtNum(u.passes.expired)}` : "—"}</td>
     <td class="nowrap">${limitsSummary(u.limits)}</td>
     <td class="muted nowrap">${fmtAgo(u.last_seen)}${u.last_ip ? ` · <bdi title="${esc(u.last_ip)}">${esc(shortIp(u.last_ip))}</bdi>${u.last_place && u.last_place.country ? ` ${tipLine(esc(u.last_place.country), fmtPlace(u.last_place))}` : ""}` : ""}</td>
     <td>${userActions(u)}</td></tr>`;
@@ -3414,7 +3408,7 @@ async function renderAccounts(main) {
     <td>${a.email ? bdi(a.email) : "—"}</td>
     <td><span data-tip-html="${esc(esc(a.detail))}"><span class="dot" style="background:${css(a.healthy ? "--good" : "--critical")};margin-inline-end:6px"></span>${a.healthy ? t("acct.ok") : a.state === "needs_login" ? t("acct.needs_login") : t("acct.not_ok")}</span></td>
     <td>${planCell(a)}</td><td class="nowrap">${sellCell(a)}</td>
-    <td class="nowrap">${t("acct.passes_n", { running: fmtNum(a.running_passes), queued: fmtNum(a.queued_passes) })}</td><td class="r">${fmtNum(a.assigned_users)}</td>
+    <td class="nowrap">${t("acct.passes_n", { running: fmtNum(a.running_passes), queued: fmtNum(a.queued_passes) })}</td>
     <td>${fmtTime(a.expires_at)}</td><td>${fmtTime(a.updated_at)}</td>
     <td><div class="row-actions"><button class="btn small" data-arefresh="${esc(a.account)}">${t("acct.check_plan")}</button><button class="btn small" data-relink="${esc(a.account)}">${t("acct.relink")}</button><button class="btn small danger" data-aremove="${esc(a.account)}">${t("acct.remove")}</button></div></td></tr>`;
   // A plan gone down holds fewer Pro weeks than its passes were sold at: the admin moves some off it.
@@ -3425,7 +3419,7 @@ async function renderAccounts(main) {
     ${sizesPendingBanner(sizes_pending)}${downs}
     <p class="lede">${t("acct.lede")}</p>
     <div class="controls"><button class="btn primary" id="acct-add">${t("acct.add")}</button></div>
-    ${accounts.length ? `<div class="card table-wrap"><table class="data"><thead><tr><th>${t("acct.account")}</th><th>${t("acct.email")}</th><th>${t("acct.state")}</th><th>${t("acct.plan")}${tipI("acct_plan")}</th><th>${t("acct.selling")}${tipI("acct_selling")}</th><th>${t("acct.passes")}${tipI("acct_passes")}</th><th class="r">${t("acct.users")}${tipI("acct_users")}</th><th>${t("acct.expires")}</th><th>${t("acct.updated")}</th><th></th></tr></thead>
+    ${accounts.length ? `<div class="card table-wrap"><table class="data"><thead><tr><th>${t("acct.account")}</th><th>${t("acct.email")}</th><th>${t("acct.state")}</th><th>${t("acct.plan")}${tipI("acct_plan")}</th><th>${t("acct.selling")}${tipI("acct_selling")}</th><th>${t("acct.passes")}${tipI("acct_passes")}</th><th>${t("acct.expires")}</th><th>${t("acct.updated")}</th><th></th></tr></thead>
       <tbody>${accounts.map(row).join("")}</tbody></table></div>` : `<p class="muted">${t("acct.none")}</p>`}
     ${planKeys.length ? `<div class="card" style="margin-top:16px;max-width:480px"><h3>${t("acct.factors")}${tipI("plan_factors")}</h3><p class="sub">${t("acct.factors_sub")}</p>
       <form id="f-factors"><div class="table-wrap"><table class="data"><thead><tr><th>${t("acct.plan")}</th><th class="r">${t("acct.f_7d")}</th><th class="r">${t("acct.f_5h")}</th></tr></thead><tbody>

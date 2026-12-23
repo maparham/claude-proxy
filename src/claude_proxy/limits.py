@@ -185,12 +185,13 @@ def _total_state(conn, cfg, user_id, row) -> LimitState:
 
 
 def _share_state(conn, cfg, user_id, row, now) -> LimitState:
-    """A hand-set share of the user's assigned account (users.account); skipped while none is assigned."""
+    """A hand-set share, measured on the account serving the user's pass-less requests (users.account,
+    routing.auto_account's pick); skipped while none is picked."""
     acct = conn.execute("SELECT account FROM users WHERE id=?", (user_id,)).fetchone()
     acct = acct[0] if acct else None
     if acct is None:
         st = LimitState(row["kind"], row["scope"], row["value"], row["unit"], limit=float(row["value"]), estimated=True)
-        st.skipped = "no subscription assigned"
+        st.skipped = "no subscription picked yet"
         return st
     att = quota.attribution(conn, cfg.pricing, SHARE_BUCKETS[row["kind"]], now=now, stale_after_s=cfg.quota.stale_after_s,
                             account=acct)

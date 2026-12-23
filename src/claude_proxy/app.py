@@ -479,13 +479,16 @@ async def serve(gw: Gateway, request: Request, path: str, user: dict, *, keep_co
         return JSONResponse(status_code=decision.status, content=decision.body, headers=headers or None)
     try:
         if route is None:
-            # The serving pass's account, else the user's assigned one; never another, whatever state it is in.
-            account = await gw.db.run(routing.account_for, user["id"], time.time(), served)
+            # The serving pass's account (an admin without one: an automatic pick); never another, whatever state it is in.
+            account = await gw.db.run(routing.account_for, cfg, user, time.time(), served)
+            if account is None and routing.auto_served(cfg, user):   # nothing linked to pick from
+                await record(status=503, stream=0, complete=1, error_type="gateway_needs_login")
+                return api_error(503, "api_error", routing.NO_LINKED_MSG if is_admin else UNAVAILABLE)
             if account is None:
-                await record(status=403, stream=0, complete=1, error_type="permission_error", rejected_by=routing.NO_ACCOUNT)
-                return api_error(403, "permission_error", routing.NO_ACCOUNT_MSG)
+                await record(status=402, stream=0, complete=1, error_type="billing_error", rejected_by=routing.NO_PASS)
+                return api_error(402, "billing_error", routing.NO_PASS_MSG)
             base["account"] = account
-            if account not in gw.backends:   # its login was removed since the pass was sold or the user assigned
+            if account not in gw.backends:   # its login was removed since the pass was sold
                 await record(status=503, stream=0, complete=1, error_type="gateway_needs_login")
                 return api_error(503, "api_error", f"Subscription account '{account}' is not linked." if is_admin else UNAVAILABLE)
             upstream = Upstream(gw, route, account)

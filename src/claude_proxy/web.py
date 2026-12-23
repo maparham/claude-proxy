@@ -38,7 +38,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 import httpx
 
-from . import passkeys, blog, clerk, clerk_proxy, geo, client_dist, contents, db, limits, mail, orders, passcard, payments, placement, plans, prompts, quota, referrals, refunds, routing, telegram, tickets, trials, turnstile, upstream, usage
+from . import passkeys, blog, clerk, clerk_proxy, geo, client_dist, contents, db, limits, mail, orders, passcard, payments, plans, prompts, quota, referrals, refunds, routing, telegram, tickets, trials, turnstile, upstream, usage
 from . import login as oauth_login   # `login` is the dashboard's sign-in endpoint below
 from .auth import AuthError, authenticate
 from . import capacity as capacity_mod   # `capacity` is the admin endpoint below
@@ -398,8 +398,6 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         conn.execute("BEGIN IMMEDIATE")
         try:
             uid, _ = db.create_user(conn, email)   # its own key is never shown; machines get theirs in the browser
-            if cfg.tickets.enabled:   # served from the account with the most free room (spec §3)
-                placement.assign(conn, cfg, uid, time.time())
             conn.execute("UPDATE users SET clerk_id=?, email=? WHERE id=?", (clerk_id, email, uid))
             # No credit until a ticket is granted: the first ticket removes this zero credit.
             conn.execute("INSERT INTO limits(user_id, kind, scope, value, unit, updated_at) VALUES(?,?,?,?,?,?)",
@@ -814,7 +812,6 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
                         "created_at": u["created_at"], "last_seen": last, "last_ip": last_ips.get(u["id"], {}).get("ip"),
                         "last_place": {k: v for k, v in last_ips.get(u["id"], {}).items() if k != "ip"} or None,
                         "usage": {k: tot[k].get(u["id"], usage.Totals()).to_dict() for k in periods},
-                        "account": u["account"],
                         "share": {b: (None if share[b] is None else share[b].get(u["id"], 0.0)) for b in BUCKETS},
                         "limits": [s.to_dict() for s in limits.states(conn, cfg, u["id"], now=now)],
                         "passes": tickets.counts(conn, u["id"], now),
@@ -877,7 +874,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         states = limits.states(conn, cfg, user["id"], now=now, picked=picked)
         # The account the user's next request goes to (routing.account_for). Only an admin is told its figures, and
         # even then not its name: the block is the same whichever account it is.
-        acct, account = routing.account_for(conn, user["id"], now), None
+        acct, account = routing.account_for(conn, cfg, user, now), None
         if is_admin(user):
             account = {}
             for b in BUCKETS:
@@ -1460,8 +1457,6 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         if conn.execute("SELECT 1 FROM users WHERE name=?", (name,)).fetchone():
             fail(409, f"User {name!r} already exists.")
         uid, key = db.create_user(conn, name, role=role)
-        if cfg.tickets.enabled:   # served from the account with the most free room (spec §3)
-            placement.assign(conn, cfg, uid, time.time())
         db.audit(conn, actor["id"], "user_add", name, {"role": role})
         return {"ok": True, "id": uid, "name": name, "key": key}
 
@@ -1532,17 +1527,6 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         t = trials.start(conn, cfg, user["id"], time.time())
         return {"ok": True, "starts_at": t["starts_at"], "ends_at": t["ends_at"]}
 
-    @app.put("/api/admin/users/{uid}/account")
-    async def user_account(request: Request, uid: int):
-        # The subscription the user's requests go to while no pass of theirs runs (their passes keep their own).
-        actor = admin(request, write=True)
-        u = target_user(uid)
-        account = (await _json(request)).get("account")
-        if not isinstance(account, str) or account not in {r["account"] for r in list_accounts(conn)}:
-            fail(400, f"No subscription account '{account}'." if account else "Pick a linked subscription account.")
-        conn.execute("UPDATE users SET account=? WHERE id=?", (account, u["id"]))
-        db.audit(conn, actor["id"], "user_account_set", u["name"], {"account": account, "from": u["account"]})
-        return {"ok": True, "account": account}
 
     @app.get("/api/admin/users/{uid}/passes")
     async def user_passes(request: Request, uid: int):
@@ -1681,8 +1665,7 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
                         "plan": plan, "plan_detected": seen["plan"] if seen else None,
                         "rate_limit_tier": seen["rate_limit_tier"] if seen else None, "plan_override": plans.override(conn, a),
                         "pending_change": plans.pending_change(conn, a), "sells": plans.sells(conn, a),
-                        "factor": f[plan] if plan else None, "running_passes": passes[0], "queued_passes": passes[1],
-                        "assigned_users": conn.execute("SELECT COUNT(*) FROM users WHERE account=?", (a,)).fetchone()[0]})
+                        "factor": f[plan] if plan else None, "running_passes": passes[0], "queued_passes": passes[1]})
         return {"accounts": out, "factors": f, "plans": plans.PLAN_LABELS, "sizes_pending": db.sizes_pending(conn)}
 
     @app.put("/api/admin/accounts/{account}/plan")

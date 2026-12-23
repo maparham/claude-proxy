@@ -179,7 +179,7 @@ async def test_poller_records_its_account(db):
     assert quota.latest_profile(conn, account="b")["profile"]["organization"]["organization_type"] == "claude_max"
 
 
-def test_hand_set_share_on_assigned_account(db):
+def test_hand_set_share_on_the_picked_account(db):
     conn = db[1]
     cfg = tcfg()
     carol, _ = create_user(conn, "carol")
@@ -196,4 +196,4 @@ def test_hand_set_share_on_assigned_account(db):
     conn.execute("UPDATE users SET account='a' WHERE id=?", (carol,))
     assert limits._share_state(conn, cfg, carol, row, NOW).exceeded
     conn.execute("UPDATE users SET account=NULL WHERE id=?", (carol,))
-    assert limits._share_state(conn, cfg, carol, row, NOW).skipped == "no subscription assigned"
+    assert limits._share_state(conn, cfg, carol, row, NOW).skipped == "no subscription picked yet"

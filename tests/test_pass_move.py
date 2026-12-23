@@ -89,7 +89,7 @@ def test_move_keeps_used_percent(env):
     assert ratio(w1) == pytest.approx(ratio(w0), abs=1e-3)
     assert ratio(h1) == pytest.approx(ratio(h0), abs=1e-3)
     assert capacity._debt(conn, cfg, t2, WEEK_START, 100.0, NOW + 10) == pytest.approx(debt * 20)
-    assert routing.account_for(conn, ids["alice"], NOW + 10) == "p"
+    assert routing.account_for(conn, cfg, {"id": ids["alice"], "role": "user"}, NOW + 10) == "p"
     mv = conn.execute("SELECT from_account, to_account, from_share_pct, moved_by FROM ticket_moves WHERE ticket_id=?",
                       (t["id"],)).fetchall()
     assert [tuple(r) for r in mv] == [("m", "p", 1.25, ids["admin"])]

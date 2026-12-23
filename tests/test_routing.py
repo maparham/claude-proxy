@@ -1,5 +1,6 @@
 """Serving from several subscription accounts (2026-11-24 spec §4, §6): one backend and poller per account; a request
-goes to its serving pass's account, else to the user's assigned one, else is refused; never to another account."""
+goes to its serving pass's account; with none, an admin's goes to an automatic sticky pick and anyone else's is refused
+(passes on). Never to another account."""
 import time
 
 import pytest
@@ -81,24 +82,35 @@ async def test_pass_account_serves(two, anthropic):
     assert new and {r[0] for r in new} == {"b"}
 
 
-async def test_no_pass_uses_assigned(two, anthropic):
+async def test_admin_without_a_pass_gets_a_sticky_pick(two, anthropic):
     gw, conn, alice, key = two
-    assign(conn, alice, "a")
-    r = await post(gw, key)
-    assert r.status_code == 200, r.text
-    assert tokens_seen(anthropic) == ["Bearer tok-a"]
-    assert last_row(conn)["account"] == "a"
+    conn.execute("UPDATE users SET role='admin' WHERE id=?", (alice,))
+    assign(conn, alice, "b")   # picked earlier: kept while it is linked and active, for the prompt cache
+    assert (await post(gw, key)).status_code == 200
+    assert tokens_seen(anthropic) == ["Bearer tok-b"] and last_row(conn)["account"] == "b"
+    conn.execute("UPDATE credentials SET state='needs_login' WHERE account='b'")
+    assert (await post(gw, key)).status_code == 200   # its pick went down: a new one, remembered
+    assert tokens_seen(anthropic)[-1] == "Bearer tok-a" and last_row(conn)["account"] == "a"
+    assert routing.auto_account(conn, gw.cfg, alice, time.time()) == "a"
+    assert conn.execute("SELECT account FROM users WHERE id=?", (alice,)).fetchone()[0] == "a"
 
 
-async def test_unassigned_refused(two, anthropic):
+async def test_user_without_a_pass_refused(two, anthropic):
     gw, conn, alice, key = two
-    assign(conn, alice, None)   # unassigned since the gateway started (it assigns those it finds at start)
+    assign(conn, alice, "a")   # a leftover pick never serves a user while passes are on
     r = await post(gw, key)
-    assert r.status_code == 403
-    assert r.json()["error"] == {"type": "permission_error", "message": "No subscription is assigned to you; ask the admin."}
+    assert r.status_code == 402
+    assert r.json()["error"] == {"type": "billing_error", "message": routing.NO_PASS_MSG}
     row = last_row(conn)
-    assert row["rejected_by"] == "no_account" and row["account"] is None
+    assert row["rejected_by"] == "no_pass" and row["account"] is None
     assert anthropic.calls == []
+
+
+async def test_passes_off_every_user_gets_the_pick(two, anthropic):
+    gw, conn, alice, key = two
+    gw.cfg.tickets.enabled = False
+    assert (await post(gw, key)).status_code == 200
+    assert last_row(conn)["account"] in ("a", "b")
 
 
 async def test_serving_pass_switch_moves_account(two, anthropic, monkeypatch):
@@ -142,9 +154,6 @@ async def test_unhealthy_account_never_fails_over(two, anthropic):
     assert r.status_code == 503
     assert "Bearer tok-b" not in tokens_seen(anthropic)
     assert last_row(conn)["account"] == "a"
-    bob, bob_key = dbm.create_user(conn, "bob")
-    assign(conn, bob, "b")
-    assert (await post(gw, bob_key)).status_code == 200
     async with asgi_client(create_app(gw)) as c:
         assert (await c.get("/health")).json()["credential"] is False
 
@@ -182,7 +191,7 @@ def test_sync_accounts_live(cfg, db):
     assert gw.backends["a"] is a
 
 
-def test_remove_refused_with_passes_or_users(cfg, db):
+def test_remove_refused_with_passes(cfg, db):
     conn = db[1]
     seed_oauth(conn, account="default")
     seed_oauth(conn, account="a", access="x", sub="s-a")
@@ -194,10 +203,8 @@ def test_remove_refused_with_passes_or_users(cfg, db):
         login.remove_account(conn, "b")
     conn.execute("UPDATE tickets SET cancelled_at=? WHERE id=?", (int(time.time()), tid))
     assign(conn, uid, "b")
-    with pytest.raises(login.LoginError, match="1 users are assigned to it"):
-        login.remove_account(conn, "b")
-    assign(conn, uid, "a")
-    login.remove_account(conn, "b")
+    login.remove_account(conn, "b")   # a pick on it is let go, never a reason to refuse
+    assert conn.execute("SELECT account FROM users WHERE id=?", (uid,)).fetchone()[0] is None
     login.remove_account(conn, "default")
     assert [r["account"] for r in conn.execute("SELECT account FROM credentials")] == ["a"]
     with pytest.raises(login.LoginError, match="last linked"):
@@ -225,7 +232,7 @@ def test_status_lists_every_account(cfg, db, capsys):
 
 def test_migration_gives_default_to_users_left_without_an_account(db):
     # Users made on live between the release that added users.account and this one have NULL: until now every
-    # request was served from 'default', so they keep it. Once only: a NULL made later is left to placement.assign.
+    # request was served from 'default', so they keep it. Once only: a NULL made later stays (routing.auto_account picks).
     conn = db[1]
     seed_oauth(conn, account="default")
     conn.execute("DELETE FROM settings WHERE key=?", (dbm.USERS_ACCOUNT_FIXED_KEY,))
@@ -248,30 +255,10 @@ def test_migration_assigns_nothing_without_a_default_account(db):
     assert conn.execute("SELECT 1 FROM settings WHERE key=?", (dbm.USERS_ACCOUNT_FIXED_KEY,)).fetchone()
 
 
-def test_gateway_start_assigns_users_without_an_account(cfg, db):
+def test_create_user_gets_no_account(db):
     conn = db[1]
-    a, _ = dbm.create_user(conn, "a", account=None)
-    gone, _ = dbm.create_user(conn, "gone", account=None)
-    conn.execute("UPDATE users SET revoked_at=1 WHERE id=?", (gone,))
-    make_gateway(cfg, conn)   # nothing linked: nothing to assign
-    assert conn.execute("SELECT account FROM users WHERE id=?", (a,)).fetchone()[0] is None
-    for acct in ("x", "y"):   # several linked: create_user picks none
-        seed_oauth(conn, account=acct, sub=f"s-{acct}")
-    conn.execute("UPDATE users SET account=NULL")
-    make_gateway(cfg, conn)
-    assert conn.execute("SELECT account FROM users WHERE id=?", (a,)).fetchone()[0] in ("x", "y")
-    assert conn.execute("SELECT account FROM users WHERE id=?", (gone,)).fetchone()[0] is None   # revoked: left alone
-    assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='user_account_set'").fetchone()[0] == 1
-
-
-def test_create_user_single_account(db):
-    conn = db[1]
-    assert routing.assigned(conn, dbm.create_user(conn, "none")[0]) is None
     seed_oauth(conn, account="a")
-    assert routing.assigned(conn, dbm.create_user(conn, "one")[0]) == "a"
-    assert routing.assigned(conn, dbm.create_user(conn, "given", account="zz")[0]) == "zz"
-    seed_oauth(conn, account="b", sub="s-b")
-    assert routing.assigned(conn, dbm.create_user(conn, "two")[0]) is None
+    assert conn.execute("SELECT account FROM users WHERE id=?", (dbm.create_user(conn, "one")[0],)).fetchone()[0] is None
 
 
 async def test_run_pollers_ticks_every_account_and_picks_up_logins(cfg, db, monkeypatch):

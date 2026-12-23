@@ -99,27 +99,11 @@ async def test_quota_timeline_and_capacity_per_account(env):
         assert sorted(t["share_pct"] for t in listed) == [5.0, 20.0] and {t["account"] for t in listed} == {B}
 
 
-async def test_assign_user_account(env):
+async def test_users_have_no_subscription_to_assign(env):
     gw, conn, cfg, ids, _ = env
     async with admin_client(gw) as c:
-        r = await c.put(f"/api/admin/users/{ids['alice']}/account", json={"account": B})
-        assert r.status_code == 200, r.text
-        assert conn.execute("SELECT account FROM users WHERE id=?", (ids["alice"],)).fetchone()[0] == B
-        audit = conn.execute("SELECT target, detail_json FROM audit_log WHERE action='user_account_set' ORDER BY id DESC").fetchone()
-        assert audit[0] == "alice" and json.loads(audit[1]) == {"account": B, "from": A}
-        assert {u["name"]: u["account"] for u in (await c.get("/api/users")).json()["users"]}["alice"] == B
-        r = await c.put(f"/api/admin/users/{ids['alice']}/account", json={"account": "ghost"})
-        assert r.status_code == 400 and "ghost" in r.json()["error"]
-        assert (await c.put(f"/api/admin/users/{ids['alice']}/account", json={})).status_code == 400
-        assert conn.execute("SELECT account FROM users WHERE id=?", (ids["alice"],)).fetchone()[0] == B
-        del c.headers["x-csrf-token"]
-        assert (await c.put(f"/api/admin/users/{ids['alice']}/account", json={"account": A})).status_code == 403
-    async with admin_client(gw) as c:
-        assert (await c.post(f"/api/admin/users/{ids['alice']}/disable")).status_code == 200
-    assert conn.execute("SELECT enabled FROM users WHERE id=?", (ids["alice"],)).fetchone()[0] == 0
-    async with asgi_client(create_dashboard_app(gw)) as c:
-        assert (await c.put(f"/api/admin/users/{ids['alice']}/account", json={"account": A},
-                            headers=bearer(env[4]))).status_code in (401, 403)
+        assert (await c.put(f"/api/admin/users/{ids['alice']}/account", json={"account": B})).status_code in (404, 405)
+        assert all("account" not in u for u in (await c.get("/api/users")).json()["users"])
 
 
 async def test_users_share_in_pro_weeks(env, monkeypatch):
@@ -135,7 +119,7 @@ async def test_users_share_in_pro_weeks(env, monkeypatch):
     monkeypatch.setattr(quota, "attribution", fake)
     async with admin_client(gw) as c:
         alice = next(u for u in (await c.get("/api/users")).json()["users"] if u["name"] == "alice")
-        assert alice["share"]["7d"] == pytest.approx(2.3) and alice["account"] == A
+        assert alice["share"]["7d"] == pytest.approx(2.3)
         admin = next(u for u in (await c.get("/api/users")).json()["users"] if u["name"] == "admin")
         assert admin["share"]["7d"] == 0.0
         monkeypatch.setattr(quota, "attribution", lambda *a, **k: fake(*a, **k) | {"stale": True})

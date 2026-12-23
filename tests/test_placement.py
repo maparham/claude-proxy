@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from claude_proxy import login, payments, placement, plans, tickets, trials, zarinpal
+from claude_proxy import payments, placement, plans, tickets, trials, zarinpal
 from claude_proxy.config import Currency, ZarinpalConfig
 from claude_proxy.db import create_user
 from tests.conftest import seed_oauth
@@ -184,7 +184,7 @@ def test_trial_placed(db):
     assert t["size"] == tickets.tier_size(conn, cfg, "lite")
 
 
-async def test_signup_assigns_best_account(cfg, db, monkeypatch):
+async def test_signup_assigns_no_account(cfg, db, monkeypatch):
     from claude_proxy.gateway import Gateway
     from tests.test_signup import DASH, PK, Clerk, app, signed_in
     now = int(time.time())
@@ -199,21 +199,7 @@ async def test_signup_assigns_best_account(cfg, db, monkeypatch):
     gw = Gateway(cfg, conn, http=httpx.AsyncClient(transport=httpx.MockTransport(Clerk().handler)))
     async with app(gw) as c:
         u = await signed_in(c)
-    assert conn.execute("SELECT account FROM users WHERE id=?", (u["id"],)).fetchone()[0] == "m"
-
-
-async def test_linking_an_account_assigns_unassigned_users(cfg, db):
-    """A fresh install: `init` makes the admin before any account is linked; linking one assigns them."""
-    from tests.test_login import token_endpoint
-    conn = db[1]
-    uid, _ = create_user(conn, "admin", role="admin")
-    assert conn.execute("SELECT account FROM users WHERE id=?", (uid,)).fetchone()[0] is None
-    login.start(conn, cfg, "main")
-    state = login._pending(conn, "main")["state"]
-    async with token_endpoint([]) as http:
-        await login.finish(conn, cfg, http, f"CODE#{state}", "main")
-    assert conn.execute("SELECT account FROM users WHERE id=?", (uid,)).fetchone()[0] == "main"
-    assert conn.execute("SELECT 1 FROM audit_log WHERE action='user_account_set'").fetchone()
+    assert conn.execute("SELECT account FROM users WHERE id=?", (u["id"],)).fetchone()[0] is None   # only passes are placed
 
 
 def test_no_sell_account_constant():

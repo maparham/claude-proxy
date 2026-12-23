@@ -42,7 +42,7 @@ SCHEMA = [
         password_hash TEXT,
         routes_key_hash TEXT,       -- the routes-only key (OpenCode): third-party models only
         routes_key_prefix TEXT,
-        account TEXT                -- the subscription account serving this user; NULL: unassigned
+        account TEXT                -- the pass-less pick (routing.auto_account); NULL: none yet
     )""",
     """CREATE TABLE IF NOT EXISTS limits (
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -799,7 +799,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN account TEXT")
         conn.execute("UPDATE users SET account='default'")
     # Once: users made between the release that added users.account and the one that assigns new users wrote none,
-    # though every request was still served from 'default'. They keep it; later NULLs are left to placement.assign.
+    # though every request was still served from 'default'. They keep it (now only the pass-less pick, routing.auto_account).
     if not conn.execute("SELECT 1 FROM settings WHERE key=?", (USERS_ACCOUNT_FIXED_KEY,)).fetchone():
         if conn.execute("SELECT 1 FROM credentials WHERE backend='oauth' AND account='default'").fetchone():
             conn.execute("UPDATE users SET account='default' WHERE account IS NULL")
@@ -988,22 +988,9 @@ def audit(conn: sqlite3.Connection, actor_user_id: int | None, action: str, targ
                  (int(time.time()), actor_user_id, action, target, json.dumps(detail) if detail else None))
 
 
-AUTO_ACCOUNT = object()   # create_user's default: the account a new user is assigned is picked for them
-
-
-def _auto_account(conn: sqlite3.Connection) -> str | None:
-    """The account a new user gets when none is given: the only linked one, while it is active. With several linked
-    (or the only one needing a login) none: the caller picks, or the admin assigns one."""
-    rows = conn.execute("SELECT account, state FROM credentials WHERE backend='oauth'").fetchall()
-    return rows[0][0] if len(rows) == 1 and rows[0][1] == "active" else None
-
-
 def create_user(conn: sqlite3.Connection, name: str, role: str = "user", password_hash: str | None = None,
-                account=AUTO_ACCOUNT) -> tuple[int, str]:
-    """A new user and their gateway key, shown once. `account`: the subscription account serving them (None:
-    unassigned; AUTO_ACCOUNT: _auto_account's pick)."""
-    if account is AUTO_ACCOUNT:
-        account = _auto_account(conn)
+                account: str | None = None) -> tuple[int, str]:
+    """A new user and their gateway key, shown once. `account`: an admin's remembered pass-less pick (routing.auto_account)."""
     raw, h, prefix = generate_virtual_key()
     cur = conn.execute(
         "INSERT INTO users(name, role, key_hash, key_prefix, enabled, created_at, password_hash, account) "

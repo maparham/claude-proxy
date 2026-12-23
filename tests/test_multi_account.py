@@ -109,14 +109,15 @@ def test_account_remove_refuses_the_last_row(cfg, db):
     assert [r["account"] for r in list_accounts(db[1])] == ["second"]
 
 
-def test_account_remove_refuses_an_account_with_users(cfg, db):
+def test_account_remove_lets_users_go(cfg, db):
+    """Users are not tied to a subscription: removing one a pass-less pick remembered clears that pick."""
     from claude_proxy import cli
     seed_oauth(db[1], access="a", refresh="r")
     seed_oauth(db[1], access="b", refresh="r2", account="second")
-    db[1].execute("INSERT INTO users(name, role, key_hash, key_prefix, created_at, account) VALUES('u','user','h','p',0,'default')")
-    with pytest.raises(SystemExit, match="1 users are assigned"):
-        cli.cmd_account_remove(argparse.Namespace(account="default"), cfg)
-    assert {r["account"] for r in list_accounts(db[1])} == {"default", "second"}
+    db[1].execute("INSERT INTO users(name, role, key_hash, key_prefix, created_at, account) VALUES('u','admin','h','p',0,'default')")
+    cli.cmd_account_remove(argparse.Namespace(account="default"), cfg)
+    assert {r["account"] for r in list_accounts(db[1])} == {"second"}
+    assert db[1].execute("SELECT account FROM users WHERE name='u'").fetchone()[0] is None
 
 
 async def test_refresh_without_account_keeps_identity(cfg, db):
