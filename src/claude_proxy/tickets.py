@@ -1297,7 +1297,8 @@ def move(conn: sqlite3.Connection, cfg: Config, actor: int | None, ticket_id: in
         now_5h = sum(new_5h[b["id"]] for b in bonuses if b["starts_at"] <= start < b["ends_at"])
         if now_5h > 1e-12:
             capacity.check_5h_room(conn, cfg, account, share_5h + now_5h, start, now)
-        carry_7d = carry_5h = used_before = 0.0
+        carry_7d = carry_5h = 0.0
+        used_before = 0.0   # not started: nothing used. NULL (None) below when its use can't be measured: then no floor moves
         if t["starts_at"] <= now:
             # Measured on the account it is on before anything moves; a use that can't be measured (no rate) carries 0.
             st7 = limits._ticket_7d(conn, cfg, t, now)
@@ -1306,11 +1307,14 @@ def move(conn: sqlite3.Connection, cfg: Config, actor: int | None, ticket_id: in
             # week up to now (u as a percent of the old account's capacity), less the carry of an earlier move this week,
             # which pass_left already counts through its used_before. In the target's points, as the carry is.
             week = week_bounds(conn, cfg, now, account=t["account"])
-            if week is not None:
+            if week is None or st7.current is None or not st7.capacity:
+                used_before = None   # unmeasurable: pass_left and move_add_back ignore this move, earlier rows still count
+            else:
                 piece_start = max(week[0], t["starts_at"])
-                u = (st7.current or 0.0) - capacity.move_add_back(conn, t, piece_start, st7.current or 0.0)
+                c7_prev = limits._carry(conn, t, piece_start)[0]
+                u = st7.current - capacity.move_add_back(conn, t, piece_start, c7_prev)
                 left = capacity.pass_left(conn, cfg, t, week[0], now)
-                used_before = (capacity.pass_total(conn, t) - left + (u * 100 / st7.capacity if st7.capacity else 0.0)) * f7o / f7n
+                used_before = (capacity.pass_total(conn, t) - left + u * 100 / st7.capacity) * f7o / f7n
             carry_5h = (limits._ticket_5h(conn, cfg, t, now).current or 0.0) * f5o / f5n
         # Its borrows in the target's points: own_pts converted, and the rate (tokens per point) the other way, so the
         # debt _legacy_debt measures from them converts by the same ratio.

@@ -227,7 +227,7 @@ def test_move_checks_the_bonuses_with_the_pass(env):
     assert tickets.bonuses(conn, t["id"])[0]["share_pct"] == pytest.approx(40.0)
 
 
-def _moved_pass(env, past=0.0, before=0.0, to="x"):
+def _moved_pass(env, past=0.0, before=0.0, week_capacity=100.0):
     """A week pass on `m` that used `past` in the week before this one and `before` this week, ready to move to a second
     Max 20x account. Returns it and its use measured before the move."""
     conn, cfg, ids, att = env
@@ -237,7 +237,7 @@ def _moved_pass(env, past=0.0, before=0.0, to="x"):
     t = grant_on_m(conn, cfg, ids, starts_at=WEEK_START - 2 * DAY)
     if past:
         use(conn, ids["alice"], t["id"], past * RATES["m"], WEEK_START - 3600)
-    capacity.write_week_use(conn, t["id"], WEEK_START, RATES["m"], 100.0, WEEK_START - 60)
+    capacity.write_week_use(conn, t["id"], WEEK_START, RATES["m"], week_capacity, WEEK_START - 60)
     if before:
         use(conn, ids["alice"], t["id"], before * RATES["m"], NOW - 600)
     return t, limits._ticket_7d(conn, cfg, t, NOW)
@@ -289,3 +289,47 @@ def test_move_on_a_rate_less_account_counts_each_token_once(env, monkeypatch):
 
     monkeypatch.setattr(quota, "attributed_since", attributed)
     _each_token_once(env)
+
+
+def _used_before(conn, ticket_id):
+    return [r[0] for r in conn.execute("SELECT used_before FROM ticket_moves WHERE ticket_id=? ORDER BY id", (ticket_id,))]
+
+
+def test_second_move_in_a_week_keeps_the_use_between_the_moves(env):
+    conn, cfg, ids, att = env
+    t, _ = _moved_pass(env, past=0.1, before=0.2)
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW - 300)
+    use(conn, ids["alice"], t["id"], 0.1 * RATES["x"], NOW - 100, account="x")
+    tickets.move(conn, cfg, ids["admin"], t["id"], "m", now=NOW)
+    assert _used_before(conn, t["id"])[1] == pytest.approx(0.4)
+
+
+def test_move_with_an_unknown_week_records_no_use_and_changes_nothing(env):
+    conn, cfg, ids, att = env
+    t, _ = _moved_pass(env, past=0.1, before=0.2)
+    before = capacity.pass_left(conn, cfg, t, WEEK_START, NOW)
+    att[("m", "7d")] = {"resets_at": None}
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    assert _used_before(conn, t["id"]) == [None]
+    capacity.clear_left_memo()
+    assert capacity.pass_left(conn, cfg, tickets.get(conn, t["id"]), WEEK_START, NOW + 10) == pytest.approx(before)
+
+
+def test_move_with_no_rate_records_no_use_and_changes_nothing(env, monkeypatch):
+    conn, cfg, ids, att = env
+    t, _ = _moved_pass(env, past=0.1, before=0.2)
+    before = capacity.pass_left(conn, cfg, t, WEEK_START, NOW)
+    conn.execute("UPDATE quota_snapshots SET observed_at=? WHERE account='m'", (NOW - 10 ** 6,))
+    monkeypatch.setattr(quota, "observed_rate", lambda conn_, pricing, bucket, now, days=7, *, account: None)
+    assert limits._ticket_7d(conn, cfg, t, NOW).current is None
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    assert _used_before(conn, t["id"]) == [None]
+    capacity.clear_left_memo()
+    assert capacity.pass_left(conn, cfg, tickets.get(conn, t["id"]), WEEK_START, NOW + 10) == pytest.approx(before)
+
+
+def test_move_across_plans_converts_used_before(env):
+    conn, cfg, ids, att = env
+    t, _ = _moved_pass(env, past=0.1, week_capacity=50.0)   # 0.1 points at half the capacity: 0.2 of the pass
+    tickets.move(conn, cfg, ids["admin"], t["id"], "p", now=NOW)
+    assert _used_before(conn, t["id"]) == [pytest.approx(0.2 * 20)]
