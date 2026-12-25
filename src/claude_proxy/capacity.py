@@ -103,10 +103,11 @@ def clear_left_memo() -> None:
 
 def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
     """The pass points left of the pass's total at `week_start` (2026-12-25 one-allowance spec), at least 0: its total less
-    what it used before, its seeded legacy and what it had used before its latest move. No 7-day grid: every week row
-    of the pass but the current week's measures from the row before it (or its floor), at the rate and capacity
-    recorded for that week, so a reset Anthropic moves by hours, later or earlier, neither drops nor double counts
-    anything. The move carry (carry_7d_pts) never adds here."""
+    what it used before, its seeded legacy (unless a later move froze it in used_before) and what it had used before
+    its latest move. No 7-day grid: every week row of the pass but the current week's measures from the row before it
+    (or its floor), at the rate and capacity recorded for that week, so a reset Anthropic moves by hours, later or
+    earlier, neither drops nor double counts anything. Use no row covers up to `week_start` (a week served before
+    deploy, then idle) counts at the last row's rate and capacity, else today's. The move carry never adds here."""
     # `t` is a dict (tickets.get / TICKET_COLS rows): legacy_* are read with t.get, absent before the migration.
     move = conn.execute("SELECT MAX(id) FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0]
     # Keyed on the rows it counts only: the current week's row, rewritten on every request served, never busts it.
@@ -120,19 +121,32 @@ def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
         m = conn.execute("SELECT moved_at, used_before FROM ticket_moves WHERE ticket_id=? AND used_before IS NOT NULL "
                          "ORDER BY moved_at DESC, id DESC LIMIT 1", (t["id"],)).fetchone()
         floor = max(t["starts_at"], legacy_since or 0, m[0] if m else 0)
-        used = (legacy_pts or 0.0) + (m[1] if m else 0.0)
-        prev = floor
+        # A move after the seed froze the legacy in its used_before (in the new account's points): counted there only.
+        legacy = 0.0 if m and legacy_since is not None and m[0] >= legacy_since else (legacy_pts or 0.0)
+        used = legacy + (m[1] if m else 0.0)
+        def span(start, end, rate, cap) -> float:
+            if cap <= 0:
+                return 0.0
+            if rate:
+                pts = _weighted_since(conn, cfg, t["user_id"], start, end, t["id"]) / rate
+            else:
+                pts = quota.attributed_since(conn, cfg.pricing, "7d", t["user_id"], start, end, t["id"], account=t["account"])
+            return pts * 100 / cap
+
+        prev, last = floor, None
         for week_end, rate, cap in conn.execute(
                 "SELECT week_end, rate, capacity FROM pass_week_use WHERE ticket_id=? AND week_end>? AND week_end<? "
                 "ORDER BY week_end", (t["id"], floor, bound)).fetchall():
-            if cap > 0:
-                if rate:
-                    pts = _weighted_since(conn, cfg, t["user_id"], prev, week_end, t["id"]) / rate
-                else:
-                    pts = quota.attributed_since(conn, cfg.pricing, "7d", t["user_id"], prev, week_end, t["id"],
-                                                 account=t["account"])
-                used += pts * 100 / cap
-            prev = week_end
+            used += span(prev, week_end, rate, cap)
+            prev, last = week_end, (rate, cap)
+        if week_start - prev > quota.RESET_TOLERANCE_S:
+            # A week it used but no row records (served before deploy, then idle until the reset): its use up to this
+            # week's start counts at the latest rate and capacity known, the last row's, else today's.
+            if last is None:
+                last = (quota.observed_rate(conn, cfg.pricing, "7d", now, account=t["account"]),
+                        _capacity(_att(conn, cfg, now, t["account"]), now))
+            used += span(prev, week_start, *last)
+            prev = week_start
         if prev <= now - quota.RESET_TOLERANCE_S:   # the last span is closed; an open one can still grow
             if len(_left_memo) >= LEFT_MEMO_MAX:
                 _left_memo.clear()

@@ -333,3 +333,53 @@ def test_move_across_plans_converts_used_before(env):
     t, _ = _moved_pass(env, past=0.1, week_capacity=50.0)   # 0.1 points at half the capacity: 0.2 of the pass
     tickets.move(conn, cfg, ids["admin"], t["id"], "p", now=NOW)
     assert _used_before(conn, t["id"]) == [pytest.approx(0.2 * 20)]
+
+
+def test_move_drops_the_old_accounts_current_week_record(env):
+    """The old account resets a day after the move, the new one three days after: the old account's record of the week
+    running at the move would pass pass_left's floor and count the use since the move a second time."""
+    conn, cfg, ids, att = env
+    link(conn, "x", "max_20x")
+    conn.execute("INSERT INTO quota_snapshots(observed_at, source, bucket, utilization_pct, resets_at, account) "
+                 "VALUES(?,?,?,?,?,?)", (NOW - 60, "header", "7d", 0.0, RESET7, "x"))
+    att[("m", "7d")] = {"resets_at": NOW + DAY, "window_start": NOW - 6 * DAY + 60}
+    t = grant_on_m(conn, cfg, ids, starts_at=NOW - 2 * DAY)
+    use(conn, ids["alice"], t["id"], 0.2 * RATES["m"], NOW - 600)
+    capacity.write_week_use(conn, t["id"], NOW + DAY, RATES["m"], 100.0, NOW - 500)   # as evaluate writes it
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    assert _used_before(conn, t["id"]) == [pytest.approx(0.2)]
+    assert conn.execute("SELECT COUNT(*) FROM pass_week_use WHERE ticket_id=? AND week_end>?", (t["id"], NOW)).fetchone()[0] == 0
+    use(conn, ids["alice"], t["id"], 0.1 * RATES["x"], NOW + 20, account="x")
+    t2 = tickets.get(conn, t["id"])
+    assert capacity.pass_left(conn, cfg, t2, WEEK_START, NOW + 60) == pytest.approx(capacity.pass_total(conn, t2) - 0.2)
+
+
+def test_move_with_no_use_measured_keeps_the_week_records(env):
+    conn, cfg, ids, att = env
+    link(conn, "x", "max_20x")
+    t = grant_on_m(conn, cfg, ids, starts_at=NOW - 2 * DAY)
+    capacity.write_week_use(conn, t["id"], RESET7, RATES["m"], 100.0, NOW - 500)
+    att[("m", "7d")] = {"resets_at": None}
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    assert _used_before(conn, t["id"]) == [None]
+    assert conn.execute("SELECT COUNT(*) FROM pass_week_use WHERE ticket_id=?", (t["id"],)).fetchone()[0] == 1
+
+
+def test_move_of_a_seeded_pass_counts_its_legacy_once(env):
+    conn, cfg, ids, att = env
+    link(conn, "x", "max_20x")
+    conn.execute("INSERT INTO quota_snapshots(observed_at, source, bucket, utilization_pct, resets_at, account) "
+                 "VALUES(?,?,?,?,?,?)", (NOW - 60, "header", "7d", 0.0, RESET7, "x"))
+    t = grant_on_m(conn, cfg, ids, starts_at=WEEK_START - 2 * DAY)
+    assert capacity.seed_legacy(conn, cfg, NOW - 3600) == 1
+    t = tickets.get(conn, t["id"])
+    assert t["legacy_pts"] == pytest.approx(1.25 * 2 / 7)
+    use(conn, ids["alice"], t["id"], 0.2 * RATES["m"], NOW - 600)
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    used_before = _used_before(conn, t["id"])[0]
+    assert used_before == pytest.approx(1.25 * 2 / 7 + 0.2)
+    use(conn, ids["alice"], t["id"], 0.1 * RATES["x"], NOW + 20, account="x")
+    capacity.write_week_use(conn, t["id"], RESET7, RATES["x"], 100.0, RESET7 - 60)
+    t2 = tickets.get(conn, t["id"])
+    assert capacity.pass_left(conn, cfg, t2, RESET7, RESET7 + 60) == \
+        pytest.approx(capacity.pass_total(conn, t2) - used_before - 0.1)

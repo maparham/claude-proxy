@@ -1264,6 +1264,10 @@ def move(conn: sqlite3.Connection, cfg: Config, actor: int | None, ticket_id: in
         # Its borrows in the target's points: own_pts converted, and the rate (tokens per point) the other way, so the
         # debt _legacy_debt measures from them converts by the same ratio.
         conn.execute("UPDATE pass_borrows SET own_pts=own_pts*?, rate=rate*? WHERE ticket_id=?", (f7o / f7n, f7n / f7o, ticket_id))
+        if used_before is not None:
+            # Its use up to now is frozen in used_before: the old account's record of the week running now would pass
+            # pass_left's floor (the move) and count the use since the move a second time.
+            conn.execute("DELETE FROM pass_week_use WHERE ticket_id=? AND week_end>?", (ticket_id, now))
         for b in bonuses:
             conn.execute("UPDATE ticket_bonuses SET share_pct=?, share_5h_pct=? WHERE id=?",
                          (b["share_pct"] * f7o / f7n,

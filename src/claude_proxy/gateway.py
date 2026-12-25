@@ -44,13 +44,15 @@ class Gateway:
         self._wake: asyncio.Event | None = None
         self.sync_accounts()
         self.status_page = StatusPage(self.http)
+        # Weeks over before one-allowance count as their pieces (2026-12-25 spec); idempotent, 0 on a fresh database.
+        # Tickets on or off: the first start marks the change live, so a pass started while tickets were off is not
+        # seeded as legacy once they are turned on.
+        n = capacity.seed_legacy(conn, cfg, time.time())
+        if n:
+            logger.info("one-allowance: seeded the past weeks of %d passes", n)
         if cfg.tickets.enabled:
             tickets.seed_prices(conn, cfg)
             tickets.seed_sizes(conn, cfg)
-            # Weeks over before one-allowance count as their pieces (2026-12-25 spec); idempotent, 0 on a fresh database.
-            n = capacity.seed_legacy(conn, cfg, time.time())
-            if n:
-                logger.info("one-allowance: seeded the past weeks of %d passes", n)
         else:
             # A ticket-gated user lost their sign-up credit with their first ticket and may have no other limit, so with
             # tickets off limits.evaluate refuses every request of theirs ("Tickets are paused; ask the admin.") until

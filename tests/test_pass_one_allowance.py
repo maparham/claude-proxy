@@ -395,3 +395,43 @@ def test_pass_weeks_counts_a_move_s_use_before_once(bw):
     st = pb.week(conn, cfg, ids["alice"])
     w = limits.pass_weeks(conn, cfg, t, pb.AT, st)
     assert w["ticket_pct"] == pytest.approx(100 * (before + 0.1 * 100 / st.capacity) / total)
+
+
+# --- Final review fixes -------------------------------------------------------------------------------------------
+
+def test_use_in_the_deploy_week_with_no_record_still_counts_next_week(env, monkeypatch):
+    """Deployed mid-week after the pass used its use that week, then idle until the reset: no week row exists for the
+    deploy week, yet its use before deploy counts next week (the uncovered gap up to the week's start)."""
+    conn, cfg, ids = env
+    monkeypatch.setattr(quota, "observed_rate", lambda *a, **kw: 1000.0)
+    t = grant(conn, cfg, ids, "month", WEEK_START - 9 * DAY)
+    req(conn, ids["alice"], WEEK_START + DAY, i=400, ticket=t["id"])     # used before deploy, in the deploy week
+    assert capacity.seed_legacy(conn, cfg, NOW) == 1                       # deploy; no request served after it
+    t = tickets.get(conn, t["id"])
+    assert t["legacy_since"] == WEEK_START
+    left = capacity.pass_left(conn, cfg, t, RESET7, RESET7 + 60)
+    assert left == pytest.approx(capacity.pass_total(conn, t) - t["legacy_pts"] - 0.4)
+
+
+def test_a_week_with_no_requests_and_no_record_counts_nothing(env, monkeypatch):
+    conn, cfg, ids = env
+    monkeypatch.setattr(quota, "observed_rate", lambda *a, **kw: 500.0)    # the last record's rate wins
+    t = grant(conn, cfg, ids, "month", RESET7 - 2 * DAY)
+    req(conn, ids["alice"], RESET7 - DAY, i=400, ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, RESET7 - 60)
+    # It served nothing in the week after (no record), and the week after that it is still 0.4 used.
+    total = capacity.pass_total(conn, t)
+    assert capacity.pass_left(conn, cfg, t, RESET7 + 7 * DAY, RESET7 + 7 * DAY + 60) == pytest.approx(total - 0.4)
+    # Used in that unrecorded week: counted at the last record's rate.
+    req(conn, ids["alice"], RESET7 + DAY, i=300, ticket=t["id"])
+    capacity.clear_left_memo()
+    assert capacity.pass_left(conn, cfg, t, RESET7 + 7 * DAY, RESET7 + 7 * DAY + 60) == pytest.approx(total - 0.7)
+
+
+def test_gateway_marks_the_change_live_with_tickets_off(cfg, db):
+    """A pass started while tickets were off must not be seeded as legacy when they are turned on later."""
+    import httpx
+    from claude_proxy.gateway import Gateway
+    cfg.tickets.enabled = False
+    Gateway(cfg, db[1], http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))))
+    assert db[1].execute("SELECT value FROM settings WHERE key=?", (capacity.ONE_ALLOWANCE_KEY,)).fetchone() is not None

@@ -1782,8 +1782,9 @@ async function renderTickets(main) {
   if (many) $("#ticket-acct").onchange = (e) => { S.ticketAcct = acctF = e.target.value; fill(); };
   wireSearch($("#ticket-q"), (v) => { S.ticketQ = v; fill(); });
 }
-// A pass's points of this week: used of its part, over it in red (borrowing, or Anthropic's whole-point rounding), and
-// what it may still draw. Nothing for a pass outside the week.
+// A pass's points of this week: used of what it may use this week (the less of its piece and what is left of its
+// total), over it in red (borrowing, or Anthropic's whole-point rounding), and what it may still draw. Nothing for a
+// pass outside the week.
 function weekCell(w) {
   if (!w) return `<span class="muted">—</span>`;
   const n = (v) => new Intl.NumberFormat(LOC, { maximumFractionDigits: 1 }).format(+v);
