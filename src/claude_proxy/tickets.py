@@ -1297,10 +1297,20 @@ def move(conn: sqlite3.Connection, cfg: Config, actor: int | None, ticket_id: in
         now_5h = sum(new_5h[b["id"]] for b in bonuses if b["starts_at"] <= start < b["ends_at"])
         if now_5h > 1e-12:
             capacity.check_5h_room(conn, cfg, account, share_5h + now_5h, start, now)
-        carry_7d = carry_5h = 0.0
+        carry_7d = carry_5h = used_before = 0.0
         if t["starts_at"] <= now:
             # Measured on the account it is on before anything moves; a use that can't be measured (no rate) carries 0.
-            carry_7d = (limits._ticket_7d(conn, cfg, t, now).current or 0.0) * f7o / f7n
+            st7 = limits._ticket_7d(conn, cfg, t, now)
+            carry_7d = (st7.current or 0.0) * f7o / f7n
+            # One allowance: all it used so far is frozen in pass points: the weeks before this one (pass_left) and this
+            # week up to now (u as a percent of the old account's capacity), less the carry of an earlier move this week,
+            # which pass_left already counts through its used_before. In the target's points, as the carry is.
+            week = week_bounds(conn, cfg, now, account=t["account"])
+            if week is not None:
+                piece_start = max(week[0], t["starts_at"])
+                u = (st7.current or 0.0) - capacity.move_add_back(conn, t, piece_start, st7.current or 0.0)
+                left = capacity.pass_left(conn, cfg, t, week[0], now)
+                used_before = (capacity.pass_total(conn, t) - left + (u * 100 / st7.capacity if st7.capacity else 0.0)) * f7o / f7n
             carry_5h = (limits._ticket_5h(conn, cfg, t, now).current or 0.0) * f5o / f5n
         # Its borrows in the target's points: own_pts converted, and the rate (tokens per point) the other way, so the
         # debt _legacy_debt measures from them converts by the same ratio.
@@ -1311,8 +1321,9 @@ def move(conn: sqlite3.Connection, cfg: Config, actor: int | None, ticket_id: in
                           None if b["share_5h_pct"] is None and f5o / f5n == f7o / f7n else new_5h[b["id"]], b["id"]))
         conn.execute("UPDATE tickets SET account=?, share_pct=?, share_5h_pct=? WHERE id=?", (account, share, share_5h, ticket_id))
         conn.execute("INSERT INTO ticket_moves(ticket_id, moved_at, from_account, to_account, from_share_pct, from_share_5h_pct, "
-                     "carry_7d_pts, carry_5h_pts, moved_by) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (ticket_id, now, t["account"], account, t["share_pct"], t["share_5h_pct"], carry_7d, carry_5h, actor))
+                     "carry_7d_pts, carry_5h_pts, moved_by, used_before) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     (ticket_id, now, t["account"], account, t["share_pct"], t["share_5h_pct"], carry_7d, carry_5h, actor,
+                      used_before))
         # Judged with its carry recorded, so what it already used is not reserved again on the target.
         guard.verify(start, max([t["effective_end"], *(b["ends_at"] for b in bonuses)]))
         out = {"ticket": get(conn, ticket_id), "from": t["account"], "to": account, "share_pct": share,

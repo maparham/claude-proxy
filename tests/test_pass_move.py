@@ -10,7 +10,7 @@ from claude_proxy import capacity, limits, plans, quota, routing, tickets
 from claude_proxy.db import create_user
 from tests.tickets_helpers import DAY, NOW, RESET7, WEEK_START, link, tcfg, user
 
-RATES = {"m": 20000.0, "p": 1000.0}   # weighted tokens per point: a Max 20x point is 20 Pro points
+RATES = {"m": 20000.0, "p": 1000.0, "x": 20000.0}   # weighted tokens per point: a Max 20x point is 20 Pro points
 
 
 @pytest.fixture
@@ -225,3 +225,67 @@ def test_move_checks_the_bonuses_with_the_pass(env):
     tickets.move(conn, cfg, ids["admin"], t["id"], "p", now=NOW)
     assert tickets.get(conn, t["id"])["account"] == "p"
     assert tickets.bonuses(conn, t["id"])[0]["share_pct"] == pytest.approx(40.0)
+
+
+def _moved_pass(env, past=0.0, before=0.0, to="x"):
+    """A week pass on `m` that used `past` in the week before this one and `before` this week, ready to move to a second
+    Max 20x account. Returns it and its use measured before the move."""
+    conn, cfg, ids, att = env
+    link(conn, "x", "max_20x")
+    conn.execute("INSERT INTO quota_snapshots(observed_at, source, bucket, utilization_pct, resets_at, account) "
+                 "VALUES(?,?,?,?,?,?)", (NOW - 60, "header", "7d", 0.0, RESET7, "x"))
+    t = grant_on_m(conn, cfg, ids, starts_at=WEEK_START - 2 * DAY)
+    if past:
+        use(conn, ids["alice"], t["id"], past * RATES["m"], WEEK_START - 3600)
+    capacity.write_week_use(conn, t["id"], WEEK_START, RATES["m"], 100.0, WEEK_START - 60)
+    if before:
+        use(conn, ids["alice"], t["id"], before * RATES["m"], NOW - 600)
+    return t, limits._ticket_7d(conn, cfg, t, NOW)
+
+
+def test_move_freezes_past_weeks_use(env):
+    conn, cfg, ids, att = env
+    t, _ = _moved_pass(env, past=0.4)
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    t2 = tickets.get(conn, t["id"])
+    assert conn.execute("SELECT used_before FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0] == pytest.approx(0.4)
+    assert capacity.pass_left(conn, cfg, t2, WEEK_START, NOW + 10) == pytest.approx(capacity.pass_total(conn, t2) - 0.4)
+
+
+def test_move_of_a_pass_not_started_freezes_nothing(env):
+    conn, cfg, ids, att = env
+    link(conn, "x", "max_20x")
+    t = grant_on_m(conn, cfg, ids, starts_at=NOW + DAY)
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    assert conn.execute("SELECT used_before FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0] == 0
+
+
+def _each_token_once(env):
+    conn, cfg, ids, att = env
+    t, w0 = _moved_pass(env, past=0.1, before=0.2)
+    tickets.move(conn, cfg, ids["admin"], t["id"], "x", now=NOW)
+    t2 = tickets.get(conn, t["id"])
+    assert conn.execute("SELECT used_before FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0] == pytest.approx(0.3)
+    # Empty on the new account: it has what it had before the move (its limit less its use, the carry counted once).
+    w1 = limits._ticket_7d(conn, cfg, t2, NOW + 10)
+    assert w1.limit - w1.current == pytest.approx(w0.limit - w0.current)
+    use(conn, ids["alice"], t["id"], 0.1 * RATES["m"], NOW + 20, account="x")
+    capacity.write_week_use(conn, t["id"], RESET7, RATES["m"], 100.0, RESET7 - 60)
+    assert capacity.pass_left(conn, cfg, tickets.get(conn, t["id"]), RESET7, RESET7 + 60) == \
+        pytest.approx(capacity.pass_total(conn, t2) - 0.1 - 0.3)
+
+
+def test_move_counts_each_token_once(env):
+    _each_token_once(env)
+
+
+def test_move_on_a_rate_less_account_counts_each_token_once(env, monkeypatch):
+    monkeypatch.setattr(quota, "observed_rate", lambda conn_, pricing, bucket, now, days=7, *, account: None)
+
+    def attributed(conn_, pricing, bucket, user_id, since, until, ticket_id, account=None):
+        tokens = conn_.execute("SELECT COALESCE(SUM(input_tokens),0) FROM requests WHERE ticket_id=? AND ended_at>=? AND ended_at<?",
+                               (ticket_id, since, until)).fetchone()[0]
+        return tokens / RATES["m"]
+
+    monkeypatch.setattr(quota, "attributed_since", attributed)
+    _each_token_once(env)
