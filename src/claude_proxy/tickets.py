@@ -30,30 +30,14 @@ TERMS_VERSION = "v1"
 # Ticket terms, accepted at order time and repeated in the buyer's emails (order requests design, section 5).
 # Plain text: it goes into emails as is. Names no weekday: Anthropic's reset comes from live quota data, so the
 # refill moment is formatted from resets_at at display time (2026-10-13 spec, §1).
-# The order dialog's terms (i18n.js ord.split*, ord.terms_l1, ord.terms_l3), repeated in the buyer's emails in the
+# The order dialog's terms (i18n.js ord.split_open, ord.terms_l3), repeated in the buyer's emails in the
 # language of the page they ordered from. Dates in Tehran time: the dialog shows the buyer's own clock.
 TERMS = {
     "en": {"head": "Pass terms:",
-           "split": "Your allowance renews on a fixed weekly schedule, so your pass is used in {n} parts: {pieces}. "
-                    "Whatever is left of a part when the next one starts is lost.",
            "split_one": "Your whole pass is usable until {date}.", "open": "Your whole pass is usable until it ends.",
-           "sep": ", ", "and": " and ",
-           "nums": {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}, "week": "{n} part: {pct}",
-           "halves": ("First part: {pct}", "Second part: {pct}"),
-           "nth": ("First", "Second", "Third", "Fourth", "Fifth"),
-           "l1": "Your pass is usable at your own pace until it ends. Your allowance renews on a fixed weekly schedule, so a "
-                 "pass that runs past it is used in parts; whatever is left of a part when the next one starts is lost.",
            "l3": "You can use up to a set amount in every 5 hours.", "tz": "Times are Tehran time."},
     "fa": {"head": "شرایط بسته:",
-           "split": "سهمیه شما طبق یک برنامه هفتگی ثابت تازه می‌شود، برای همین بسته شما در {n} قسمت قابل استفاده است: {pieces}. "
-                    "هر چه از یک قسمت تا شروع قسمت بعد مصرف نشود از بین می‌رود.",
            "split_one": "کل بسته شما تا {date} قابل استفاده است.", "open": "کل بسته شما تا پایانش قابل استفاده است.",
-           "sep": "، ", "and": " و ",
-           "nums": {2: "دو", 3: "سه", 4: "چهار", 5: "پنج", 6: "شش"}, "week": "قسمت {n}: {pct}",
-           "halves": ("قسمت اول: {pct}", "قسمت دوم: {pct}"),
-           "nth": ("اول", "دوم", "سوم", "چهارم", "پنجم"),
-           "l1": "بسته‌تان را تا پایانش با سرعت خودتان مصرف می‌کنید. سهمیه شما طبق یک برنامه هفتگی ثابت تازه می‌شود، برای همین "
-                 "بسته‌ای که از آن زمان بگذرد در چند قسمت مصرف می‌شود؛ هر چه از یک قسمت تا شروع قسمت بعد مصرف نشود از بین می‌رود.",
            "l3": "در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید.", "tz": "ساعت‌ها به وقت تهران است."},
 }
 TEHRAN = ZoneInfo("Asia/Tehran")
@@ -93,65 +77,30 @@ def terms_date(ts: float, lang: str) -> str:
     return t.strftime("%A, %B ") + str(t.day) + t.strftime(" at %I:%M %p")
 
 
-SPLIT_COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4")   # app.css --s1..--s5, light: a month spans up to 5 weeks
-
-
 def _terms(conn, cfg: Config, lang: str, length: str, starts_at: float | None, now: float | None, rich: bool,
            account: str | None) -> str:
-    """`starts_at` or `account` None: not known yet (an order waiting for its grant), so nothing dated, no split."""
+    """`starts_at` or `account` None: not known yet (an order waiting for its grant), so nothing dated. A pass is one
+    allowance whatever Anthropic's resets it crosses (2026-12-25): the whole pass is usable until it ends."""
     w = TERMS["fa" if lang == "fa" else "en"]
     ws = order_split(conn, cfg, starts_at, now, account=account) if starts_at is not None and account is not None else None
-    parts, days = (ws or {}).get(length) or [], LENGTHS[length]
+    dated = bool((ws or {}).get(length))
     esc = html.escape if rich else str
-
-    def pct(v):
-        s = "<1%" if 0 < v < 0.01 else f"{round(v * 100)}%"
-        return fa_num(s).replace("%", "٪") if lang == "fa" else s
-
-    bar = ""
-    if not parts:   # no quota data, or no start yet: a day pass is one allowance whatever it crosses (2026-10-30)
-        split = esc(w["open"] if length == "day" else w["l1"])
-    elif len(parts) == 1:
-        split = esc(w["split_one"].format(date=terms_date(starts_at + days * DAY, lang)))
-    else:
-        def name(v, i):   # parts, never weeks: the buyer bought a length, not Anthropic's weeks
-            return esc(w["week"].format(n=w["nth"][i] if i < len(w["nth"]) else i + 1, pct=pct(v)))
-
-        pieces = [name(v, i) for i, v in enumerate(parts)]   # never a weekly reset's date: that is the account's
-        n = w["nums"].get(len(parts)) or (fa_num(len(parts)) if lang == "fa" else str(len(parts)))
-        split = esc(w["split"]).replace("{n}", esc(n)).replace(
-            "{pieces}", esc(w["sep"]).join(pieces[:-1]) + esc(w["and"]) + pieces[-1])
-        def label(v, i):   # as the dialog's: week and percent, a narrow part's percent only, a sliver's nothing
-            if v >= 0.2:
-                return name(v, i)
-            return esc(pct(v)) if v >= 0.1 else "&nbsp;"
-
-        if rich:   # a table, which mail clients lay out: each part as wide as its share, 2px apart, its label above it
-            gap = '<td width="2" style="font-size:0;line-height:0">&nbsp;</td>'
-            widths = [f"{max(v * 100, 1):.1f}%" for v in parts]
-            labels = gap.join(f'<td width="{wd}" style="font-size:12px;font-weight:bold;line-height:16px;padding-bottom:2px;text-align:center;'
-                              f'white-space:nowrap">{label(v, i)}</td>'
-                              for i, (wd, v) in enumerate(zip(widths, parts)))
-            cells = gap.join(f'<td width="{wd}" style="height:10px;font-size:0;line-height:0;background:'
-                             f'{SPLIT_COLORS[i % len(SPLIT_COLORS)]};border-radius:2px">&nbsp;</td>' for i, wd in enumerate(widths))
-            bar = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-                   f'style="max-width:420px;margin:8px 0 4px;border-collapse:collapse"><tr>{labels}</tr><tr>{cells}</tr></table>')
-    lines = [esc(w["head"]), f"- {split}" + bar, f"- {esc(w['l3'])}"] + ([esc(w["tz"])] if len(parts) == 1 else [])   # only the one-part line names a date
-    return "\n".join(lines).replace("</table>\n", "</table>") + "\n"   # the table already breaks the line
+    split = esc(w["split_one"].format(date=terms_date(starts_at + LENGTHS[length] * DAY, lang))) if dated else esc(w["open"])   # no quota data, or no start yet
+    lines = [esc(w["head"]), f"- {split}", f"- {esc(w['l3'])}"] + ([esc(w["tz"])] if dated else [])   # only the dated line names a date
+    return "\n".join(lines) + "\n"
 
 
 def terms_text(conn, cfg: Config, lang: str, length: str, starts_at: float | None, now: float | None = None,
                account: str | None = None) -> str:
     """The order dialog's terms for a `length` ticket starting at `starts_at`, as one block for the buyer's emails:
-    how it splits across Anthropic's weeks (each piece's share), else the general line without
-    quota data; then the 5-hour line. `account`: the pass's, whose weeks it splits across."""
+    when the whole pass is usable until (once quota data and a start are known), else that it is usable until it ends;
+    then the 5-hour line. `account`: the pass's."""
     return _terms(conn, cfg, lang, length, starts_at, now, rich=False, account=account)
 
 
 def terms_html(conn, cfg: Config, lang: str, length: str, starts_at: float, now: float | None = None,
                account: str | None = None) -> str:
-    """terms_text as HTML for the email's HTML copy, with the split drawn under its sentence: a bar, each part's
-    percent on it."""
+    """terms_text escaped for the email's HTML copy."""
     return _terms(conn, cfg, lang, length, starts_at, now, rich=True, account=account)
 
 
@@ -238,9 +187,7 @@ def order_split(conn, cfg: Config, starts_at: float, now: float | None = None, *
     out = {"starts_at": starts_at, "resets": [first + k * 7 * DAY for k in range(6) if first + k * 7 * DAY < starts_at + max(LENGTHS.values()) * DAY]}
     for length, days in LENGTHS.items():
         parts = week_split(conn, cfg, 7 / days, int(starts_at), int(starts_at) + days * DAY, now, account=account) or []
-        if length == "day" and parts:
-            parts = [1.0]   # it borrows its next part as it needs it (2026-10-30): one allowance, whatever reset it crosses
-        out[length] = parts   # share 7/days per week makes the pieces fractions of the whole ticket
+        out[length] = [1.0] if parts else []   # a pass is one allowance whatever reset it crosses (2026-12-25)
     return out
 
 class TicketError(Exception):

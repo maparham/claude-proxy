@@ -450,9 +450,10 @@ def test_user_view_and_status_line_name_the_week_limit(env):
     assert line.startswith("alice · 5h 0% (resets in") and line.endswith(" · week 0%")   # never the weekly reset
 
 
-def test_status_line_shows_each_week_of_a_ticket_and_the_whole(env):
-    """A week ticket bought 3 days before Anthropic's reset spans two weeks: the line gives each week's use and the
-    ticket's, not the reset time."""
+def test_status_line_shows_one_meter_and_the_whole_pass(env):
+    """A week pass bought 3 days before Anthropic's reset spans two weeks but is one allowance (2026-12-25): the line
+    gives the pass's whole use, never a part, nor the reset time."""
+    from claude_proxy import capacity
     from claude_proxy.web import _status_line
     conn, cfg, ids, t = env
     req(conn, ids["alice"], NOW - 500, i=1000)
@@ -460,77 +461,26 @@ def test_status_line_shows_each_week_of_a_ticket_and_the_whole(env):
     sts = limits.states(conn, cfg, ids["alice"], now=NOW)
     weekly = next(s for s in sts if s.kind == "share_7d")
     weeks = limits.ticket_weeks(conn, cfg, ids["alice"], NOW, weekly)
-    assert [w["state"] for w in weeks["weeks"]] == ["current", "future"]
-    assert weeks["weeks"][0]["pct"] == pytest.approx(weekly.pct) and weeks["weeks"][1]["pct"] == 0
-    assert weeks["ticket_pct"] == pytest.approx(weekly.pct * (3 * DAY + 300) / (7 * DAY))   # this week holds 3d + 300s of 7d
-    assert [w["share"] for w in weeks["weeks"]] == pytest.approx([(3 * DAY + 300) / (7 * DAY), 1 - (3 * DAY + 300) / (7 * DAY)])
+    assert [w["state"] for w in weeks["weeks"]] == ["current"] and weeks["weeks"][0]["share"] == 1.0
+    assert weeks["weeks"][0]["pct"] == pytest.approx(weekly.pct)
+    assert weeks["ticket_pct"] == pytest.approx(100 * (weekly.current * 100 / weekly.capacity) / capacity.pass_total(conn, t))
     line = _status_line(user(conn, ids["alice"]), sts, None, weeks)
-    assert line.startswith(f"alice · {weekly.pct:.0f}% of first part · 0% of second part · {weeks['ticket_pct']:.0f}% used "
-                         "(expires in 6d:23h:55m)")   # granted 300 s ago
-    assert "First part ended" not in line and line.count("resets in") == 1   # only the 5-hour limit's
-    later = limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)   # into the second week: the first is over
-    assert [w["state"] for w in later["weeks"]] == ["past", "current"]
-    assert "part" not in limits_line(conn, cfg, ids, later)   # in its last part: the whole pass's use only
+    assert f"{weeks['ticket_pct']:.0f}% used (expires in 6d:23h:55m)" in line   # granted 300 s ago
+    assert "part" not in line and line.count("resets in") == 1   # only the 5-hour limit's
+    later = limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)   # into the second week
+    assert len(later["weeks"]) == 1 and "part" not in limits_line(conn, cfg, ids, later)
 
 
-def test_an_ended_part_counts_its_whole_piece_toward_the_whole(env):
-    """What a part left unspent is gone at its end: it counts as used, so the whole reads what is really left."""
-    conn, cfg, ids, t = env
-    req(conn, ids["admin"], NOW - 110, i=100_000)     # the account's point is 100k tokens
-    req(conn, ids["alice"], NOW - 100, i=10)          # barely any use in the first part
-    fresh(conn, NOW - 50, util5=1, util7=1)
-    later = limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)
-    assert later["weeks"][0]["pct"] == 100   # what it left is gone: drawn full on the split bar
-    assert later["ticket_pct"] == pytest.approx(100 * later["weeks"][0]["share"])
-
-
-def test_an_ended_part_keeps_the_bonus_that_ran_in_it(env):
-    """A bonus over in its part still made that part bigger while it ran: the part's piece and share keep it."""
-    conn, cfg, ids, t = env
-    req(conn, ids["alice"], NOW - 100, i=1000)
-    fresh(conn, NOW - 50, util5=1, util7=1)
-    before = limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)["weeks"][0]["share"]
-    conn.execute("INSERT INTO ticket_bonuses(ticket_id, share_pct, starts_at, ends_at, granted_at) VALUES(?,?,?,?,?)",
-                 (t["id"], 7, NOW, NOW + DAY, NOW))
-    assert limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)["weeks"][0]["share"] > before + 0.01
-
-
-def test_status_line_in_a_pass_s_last_part_gives_only_the_whole_use():
-    """Once the earlier parts are over, the line reads the whole pass's use (pass_weeks counts them as spent, so it
-    reaches 100% as the last part does)."""
+def test_status_line_is_the_whole_pass_s_use_whatever_the_weeks():
+    """One entry whatever the pass crosses: the line reads the whole pass's use, and says used up for now when the
+    week's meter is full (gclaude warns on the highest percentage on the line)."""
     from claude_proxy.web import _ticket_weeks_text
-    weeks = {"weeks": [{"pct": 100.0, "state": "past"}, {"pct": 77.0, "state": "current"}], "ticket_pct": 98.8,
-             "ends_in": 2 * 3600, "length": "week"}
+    weeks = {"weeks": [{"pct": 77.0, "state": "current", "share": 1.0}], "ticket_pct": 98.8, "ends_in": 2 * 3600, "length": "week"}
     assert _ticket_weeks_text(weeks, "") == "99% used (expires in 2h:0m)"
-    three = {"weeks": [{"pct": 90.0, "state": "past"}, {"pct": 20.0, "state": "current"}, {"pct": 0.0, "state": "future"}],
-             "ticket_pct": 40.0, "ends_in": 9 * DAY, "length": "month"}
-    assert _ticket_weeks_text(three, "").startswith("First part ended · 20% of second part · 0% of third part · ")
-
-
-def test_a_part_that_went_over_counts_only_its_piece_toward_the_whole(env):
-    """A first part spent past its piece does not read the pass as used up while the second part still has room."""
-    conn, cfg, ids, t = env
-    req(conn, ids["alice"], NOW - 100, i=10_000_000)   # far beyond the first part's piece
-    fresh(conn, NOW - 50, util5=10, util7=10)
-    later = limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)
-    assert [w["state"] for w in later["weeks"]] == ["past", "current"] and later["weeks"][0]["pct"] == 100   # ended: spent
-    assert later["ticket_pct"] == pytest.approx(100 * later["weeks"][0]["share"])   # the first piece, all of it, no more
-
-
-def test_status_line_gives_a_day_pass_across_the_reset_only_its_whole_use():
-    """A day pass that crosses Anthropic's weekly reset is one allowance on the line; a week pass is in parts."""
-    from claude_proxy.web import _ticket_weeks_text
-    weeks = {"weeks": [{"pct": 100.0, "state": "current"}, {"pct": 0.0, "state": "future"}], "ticket_pct": 60.0,
-             "ends_in": 23 * 3600, "length": "day"}
-    assert _ticket_weeks_text(weeks | {"length": "week"}, "").startswith("100% of first part · 0% of second part · ")
-    # It borrows its next part as it needs it (2026-10-30), so it is one allowance: never a part on the line.
-    weeks["weeks"] = [{"pct": 85.0, "state": "current"}, {"pct": 0.0, "state": "future"}]
-    assert _ticket_weeks_text(weeks, "") == "60% used (expires in 23h:0m)"
-    weeks["weeks"] = [{"pct": 100.0, "state": "past"}, {"pct": 85.0, "state": "current"}]
-    assert _ticket_weeks_text(weeks, "") == "60% used (expires in 23h:0m)"
-    # Stopped before the reset (no room to borrow): said, with a 100% figure gclaude warns on.
-    weeks["weeks"] = [{"pct": 100.0, "state": "current"}, {"pct": 0.0, "state": "future"}]
-    assert _ticket_weeks_text(weeks, "") == "used up for now (100%) · 60% used (expires in 23h:0m)"
+    weeks["weeks"][0]["pct"] = 85.0
+    assert _ticket_weeks_text(weeks | {"ticket_pct": 60.0, "ends_in": 23 * 3600, "length": "day"}, "") == "60% used (expires in 23h:0m)"
+    weeks["weeks"][0]["pct"] = 100.0   # stopped before the reset (no room to borrow): said, with a 100% figure gclaude warns on
+    assert _ticket_weeks_text(weeks | {"ticket_pct": 60.0, "ends_in": 23 * 3600}, "") == "used up for now (100%) · 60% used (expires in 23h:0m)"
 
 
 def test_days_and_hours():
@@ -681,51 +631,48 @@ def test_set_size_5h_rejects_bad_values(db):
 
 
 def test_order_split_gives_each_week_its_fraction_of_the_ticket(db):
-    """The order terms: a week ticket starting a day into Anthropic's week holds 1/7 there and 6/7 in the next."""
+    """The order terms: a pass is one allowance (2026-12-25), so every length is one part whatever resets it crosses;
+    `resets` still lists the account's."""
     conn, cfg, ids = seeded(db)
     assert tickets.order_split(conn, cfg, NOW, now=NOW, account="default") is None   # no weekly reset known yet
     fresh(conn, NOW - 600)
     s = tickets.order_split(conn, cfg, RESET7 - DAY, now=NOW, account="default")
-    assert "first_reset" not in s and s["week"] == pytest.approx([1 / 7, 6 / 7])
-    assert s["day"] == pytest.approx([1.0]) and sum(s["month"]) == pytest.approx(1.0)
+    assert "first_reset" not in s and s["week"] == [1.0]
+    assert s["day"] == s["week"] == s["month"] == [1.0]
     later = tickets.order_split(conn, cfg, RESET7 + 2 * DAY, now=NOW, account="default")   # queued past this reset: the next one is first
-    assert later["week"] == pytest.approx([5 / 7, 2 / 7])
+    assert later["week"] == [1.0] and later["resets"][0] == RESET7 + 7 * DAY
 
 
 def test_terms_text_is_the_order_dialogs_terms(db):
-    """The buyer's emails repeat the dialog's terms: the weekly split by share, never a reset's date,
-    then the 5-hour line."""
+    """The buyer's emails repeat the dialog's terms: the whole pass is usable until its end (dated once the start and
+    the quota data are known), never parts, then the 5-hour line and the time zone."""
     conn, cfg, ids = seeded(db)
-    assert tickets.terms_text(conn, cfg, "en", "week", NOW, now=NOW, account="default") == (   # no weekly reset known: the general line
-        "Pass terms:\n- " + tickets.TERMS["en"]["l1"] + "\n- You can use up to a set amount in every 5 hours.\n")
-    assert "usable until it ends" in tickets.terms_text(conn, cfg, "en", "day", NOW, now=NOW, account="default")   # a day pass: one allowance
-    assert "usable until it ends" in tickets.terms_text(conn, cfg, "en", "day", None, account="default")          # no start yet: nothing dated
+    five = "\n- You can use up to a set amount in every 5 hours.\n"
+    for length in ("day", "week", "month"):   # no weekly reset known, or no start yet: nothing dated
+        assert tickets.terms_text(conn, cfg, "en", length, NOW, now=NOW, account="default") == (
+            "Pass terms:\n- Your whole pass is usable until it ends." + five)
+        assert tickets.terms_text(conn, cfg, "en", length, None, account="default") == (
+            "Pass terms:\n- Your whole pass is usable until it ends." + five)
     fresh(conn, NOW - 600)
-    # Parts, never weeks; why there are parts; and that a part's rest is lost.
-    assert tickets.terms_text(conn, cfg, "en", "week", RESET7 - DAY, now=NOW, account="default") == (
-        "Pass terms:\n- Your allowance renews on a fixed weekly schedule, so your pass is used in two parts: First part: 14% "
-        "and Second part: 86%. Whatever is left of a part when the next one starts is lost."
-        "\n- You can use up to a set amount in every 5 hours.\n")
-    assert tickets.terms_text(conn, cfg, "fa", "week", RESET7 - DAY, now=NOW, account="default") == (
-        "شرایط بسته:\n- سهمیه شما طبق یک برنامه هفتگی ثابت تازه می‌شود، برای همین بسته شما در دو قسمت قابل استفاده است: "
-        "قسمت اول: ۱۴٪ و قسمت دوم: ۸۶٪. هر چه از یک قسمت تا شروع قسمت بعد مصرف نشود از بین می‌رود."
-        "\n- در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید.\n")
-    assert "week" not in tickets.terms_text(conn, cfg, "en", "week", None, account="default").replace("weekly", "")
-    assert "کل بسته شما تا" in tickets.terms_text(conn, cfg, "fa", "day", RESET7 - DAY, now=NOW, account="default")
+    start = RESET7 - DAY
+    assert tickets.terms_text(conn, cfg, "en", "week", start, now=NOW, account="default") == (
+        "Pass terms:\n- Your whole pass is usable until " + tickets.terms_date(start + 7 * DAY, "en") + "." + five + "Times are Tehran time.\n")
+    assert tickets.terms_text(conn, cfg, "fa", "week", start, now=NOW, account="default") == (
+        "شرایط بسته:\n- کل بسته شما تا " + tickets.terms_date(start + 7 * DAY, "fa") + " قابل استفاده است."
+        "\n- در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید.\nساعت‌ها به وقت تهران است.\n")
+    assert "کل بسته شما تا" in tickets.terms_text(conn, cfg, "fa", "day", start, now=NOW, account="default")
     assert "کل بسته شما تا" in tickets.terms_text(conn, cfg, "fa", "day", RESET7 - DAY / 2, now=NOW, account="default")   # across the reset too
 
 
-def test_buyer_mail_html_draws_the_split(db):
-    """The email's HTML copy: the body, with its terms' split drawn as a bar of one cell per week, as wide as its share."""
+def test_buyer_mail_html_has_no_split_bar(db):
+    """The email's HTML copy: the body with its terms block escaped; no bar, since a pass is one allowance."""
     conn, cfg, ids = seeded(db)
     fresh(conn, NOW - 600)
     terms = tickets.terms_text(conn, cfg, "fa", "week", RESET7 - DAY, now=NOW, account="default")
     body = f"سفارش شما <b>\n\n{terms}پایان\n"
     h = tickets.mail_html(conn, cfg, "fa", "week", RESET7 - DAY, body, account="default")
-    assert h.startswith('<div dir="rtl"') and "&lt;b&gt;" in h and "پایان" in h
-    assert h.count('width="14.3%"') == 2 and h.count('width="85.7%"') == 2   # a label cell and a bar cell per part
-    assert ">۱۴٪</td>" in h and ">قسمت دوم: ۸۶٪</td>" in h   # 14% is too narrow for its name
-    assert "border-radius:2px\">&nbsp;</td>" in h
+    assert h.startswith('<div dir="rtl"') and "&lt;b&gt;" in h and "پایان" in h and "کل بسته شما تا" in h
+    assert "<table" not in h and "قسمت" not in h
     assert tickets.mail_html(conn, cfg, "en", "week", RESET7 - DAY, "Hi\n", account="default").startswith('<div dir="ltr"')
 
 
@@ -798,9 +745,8 @@ def test_human_waits():
 
 def test_status_line_caps_use_at_100_percent():
     from claude_proxy.web import _ticket_weeks_text
-    weeks = {"weeks": [{"pct": 104.0, "state": "current"}, {"pct": 0.0, "state": "future"}], "ticket_pct": 103.0,
-             "ends_in": 3600, "length": "week"}
-    assert _ticket_weeks_text(weeks, "") == "100% of first part · 0% of second part · 100% used (expires in 1h:0m)"
+    weeks = {"weeks": [{"pct": 104.0, "state": "current", "share": 1.0}], "ticket_pct": 103.0, "ends_in": 3600, "length": "week"}
+    assert _ticket_weeks_text(weeks, "") == "used up for now (100%) · 100% used (expires in 1h:0m)"
 
 
 def test_usage_data_unavailable_says_try_again_shortly(db, monkeypatch):

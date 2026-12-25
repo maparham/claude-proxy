@@ -372,7 +372,8 @@ async def test_me_tickets_lists_past_tickets_newest_first(env):
 
 
 async def test_order_terms_split_from_the_pricing_payloads(env):
-    """The order terms' weekly split: from now on the public page, from the end of the queue when signed in."""
+    """The order terms: a pass is one allowance, so one part for every length; from now on the public page, from the end
+    of the queue when signed in. `resets` stays, for where the account's week turns."""
     gw, conn, cfg, ids, keys = env
     now = int(time.time())
     conn.execute("INSERT INTO quota_snapshots(observed_at, source, bucket, utilization_pct, resets_at) VALUES(?,?,?,?,?)",
@@ -381,10 +382,10 @@ async def test_order_terms_split_from_the_pricing_payloads(env):
     async with asgi_client(create_dashboard_app(gw)) as c:
         public = (await c.get("/api/pricing")).json()["week_split"]
         mine = (await c.get("/api/me/tickets", headers=bearer(keys["alice"]))).json()["prices"]["week_split"]
-    assert public["week"] == pytest.approx([1 / 7, 6 / 7], abs=1e-3)
+    assert public["week"] == [1.0] and public["month"] == [1.0]
     assert public["resets"][:2] == [now + DAY, now + 8 * DAY]   # where the parts split
     assert mine["starts_at"] == t["effective_end"] and mine["resets"][0] == now + 8 * DAY   # queued past one reset
-    assert mine["week"] == pytest.approx([1 / 7, 6 / 7], abs=1e-3)
+    assert mine["week"] == [1.0]
 
 
 async def test_pricing_api_says_the_servers_time(env):
@@ -543,7 +544,7 @@ async def test_with_tickets_off_a_paused_user_is_shown_and_can_be_ungated(env):
 
 
 async def test_my_status_gives_the_weekly_limits_week_breakdown(env):
-    """The dashboard shows a ticket's weekly limit as the statusline does: each Anthropic week's use and the ticket's."""
+    """The dashboard shows a pass's weekly limit as the statusline does: one meter and the pass's whole use."""
     gw, conn, cfg, ids, keys = env
     now = time.time()
     for bucket in ("5h", "7d"):
@@ -553,8 +554,8 @@ async def test_my_status_gives_the_weekly_limits_week_breakdown(env):
         assert (await grant(c, {"user": "alice", "tier": "lite", "length": "week", "currency": "USD"})).status_code == 200
         me = (await c.get("/api/me/status", headers=bearer(keys["alice"]))).json()
     weekly = next(v for v in me["limits"] if v["kind"] == "weekly_limit")
-    assert [w["state"] for w in weekly["weeks"]["weeks"]] == ["current", "future"] and weekly["weeks"]["ticket_pct"] == 0
-    assert "0% of first part · 0% of second part · 0% used (expires in 6d:23h:59m)" in me["line"]
+    assert [w["state"] for w in weekly["weeks"]["weeks"]] == ["current"] and weekly["weeks"]["ticket_pct"] == 0
+    assert "0% used (expires in 6d:23h:59m)" in me["line"] and "part" not in me["line"]
     assert me["line"].startswith("alice · Lite week pass · ")   # the statusline names the ticket it runs on
 
 

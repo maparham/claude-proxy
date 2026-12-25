@@ -340,3 +340,38 @@ def test_two_requests_in_a_week_reuse_the_past_weeks_memo(bw, monkeypatch):
     assert n > 0
     assert pb.check(conn, cfg, ids["alice"], now=AFTER + 5) is None   # the first wrote this week's row
     assert len(calls) == n
+
+
+def test_pass_weeks_is_one_entry_with_whole_use(env, monkeypatch):
+    from claude_proxy import limits
+    conn, cfg, ids = env
+    t = grant(conn, cfg, ids, "week", WEEK_START - 3 * DAY)          # across the reset: three days before it, four after
+    req(conn, ids["alice"], WEEK_START - DAY, i=400, ticket=t["id"])   # 0.4 points in the week before
+    capacity.write_week_use(conn, t["id"], WEEK_START, 1000.0, 100.0, WEEK_START - 60)
+    req(conn, ids["alice"], NOW - 60, i=100, ticket=t["id"])           # 0.1 this week
+    monkeypatch.setattr(quota, "observed_rate", lambda *a, **kw: 1000.0)
+    w = limits.pass_weeks(conn, cfg, t, NOW)
+    total = capacity.pass_total(conn, t)
+    assert len(w["weeks"]) == 1 and w["weeks"][0]["state"] == "current" and w["weeks"][0]["share"] == 1.0
+    assert w["ticket_pct"] == pytest.approx(100 * 0.5 / total)
+
+
+def test_status_line_says_used_up_for_now_when_the_week_is_full():
+    from claude_proxy.web import _ticket_weeks_text
+    weeks = {"weeks": [{"pct": 100, "state": "current", "share": 1.0}], "ticket_pct": 40, "ends_in": 3 * DAY, "length": "week"}
+    assert _ticket_weeks_text(weeks, "").startswith("used up for now (100%) · ")
+    weeks["weeks"][0]["pct"] = 60
+    assert _ticket_weeks_text(weeks, "").startswith("40% used")
+
+
+@pytest.mark.parametrize("length", ["day", "week", "month"])
+def test_terms_have_no_parts_for_any_length(env, length):
+    conn, cfg, ids = env
+    start = RESET7 - 3600   # a month or a week pass would cross resets
+    for lang in ("en", "fa"):
+        w = tickets.TERMS[lang]
+        text = tickets.terms_text(conn, cfg, lang, length, start, now=NOW, account="default")
+        date = tickets.terms_date(start + LENGTHS[length] * DAY, lang)
+        assert w["split_one"].format(date=date) in text and w["tz"] in text
+        assert "parts" not in text and "قسمت" not in text
+        assert w["open"] in tickets.terms_text(conn, cfg, lang, length, None, account="default")   # not dated yet

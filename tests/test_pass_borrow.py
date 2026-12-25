@@ -273,7 +273,7 @@ def test_split_bar_follows_what_was_borrowed(env):
     st = week(conn, cfg, ids["alice"])
     weeks = limits.ticket_weeks(conn, cfg, ids["alice"], AT, st)
     whole = OWN + NEXT
-    assert [w["share"] for w in weeks["weeks"]] == pytest.approx([0.4 / whole, (NEXT - (0.4 - OWN)) / whole])
+    assert [w["share"] for w in weeks["weeks"]] == [1.0]
     assert weeks["weeks"][0]["pct"] == pytest.approx(100 * 0.4 / whole)    # the meter: use of what it may use now
     assert weeks["ticket_pct"] == pytest.approx(100 * 0.4 / whole)
     assert _ticket_weeks_text(weeks, "").startswith(f"{100 * 0.4 / whole:.0f}% used")   # one allowance: no part named
@@ -380,7 +380,7 @@ def test_a_week_pass_over_its_part_shows_no_phantom_debt_on_the_next(db):
     t = grant(conn, cfg, ids, ids["alice"], length="week")
     use(conn, ids["alice"], t, 200, 1.2)                  # over its 2-hour part (a race, say): it waits, it borrows nothing
     w = limits.pass_weeks(conn, cfg, t, AT, week(conn, cfg, ids["alice"]))
-    assert [x["share"] for x in w["weeks"]] == pytest.approx([2 * 3600 / (7 * DAY), 1 - 2 * 3600 / (7 * DAY)])
+    assert len(w["weeks"]) == 1 and w["weeks"][0]["share"] == 1.0
 
 
 def test_a_day_pass_that_borrowed_all_its_next_part_is_used_up_not_back_at_the_reset(env):

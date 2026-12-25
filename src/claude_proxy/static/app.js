@@ -441,23 +441,8 @@ function meter(pct, at) {
   const pos = v > 70 ? `inset-inline-end:${(100 - v).toFixed(1)}%` : `inset-inline-start:${v.toFixed(1)}%`;
   return `<div class="meter-at">${bar}<small style="${pos}">${at.label}</small></div>`;
 }
-// A pass's use by part, for its split bar: each part's percent, and the part in use's written in it.
-// `resets`: when each part after the first starts, marked under the split.
-function partUse(w, resets) {
-  const cur = w.weeks.findIndex((x) => x.state === "current");
-  const rel = resets.map((r) => (r > Date.now() / 1000 ? t("ov.in_d", { d: fmtDur(r - Date.now() / 1000 - (S.tkSkew || 0)) }) : ""));
-  // An ended part reads as ended, the part in use its percent, a future one nothing. An ended part is drawn unfilled:
-  // its 100% (what it left is gone) drawn solid read as all of it used (2026-12-04).
-  const labels = w.weeks.map((x) => (x.state === "past" ? t("lim.part_ended")
-    : x.state === "current" ? t("lim.used_pct", { v: nf0.format(Math.floor(x.pct)) }) : ""));
-  return { pcts: w.weeks.map((x) => (x.state === "past" ? 0 : x.pct)), cur, labels, resets, rel };
-}
-const passParts = (l) => (l.weeks && l.weeks.weeks.length > 1 ? l.weeks : null);   // a pass in several parts
-// The figure a limit row writes on its meter instead of in its text: a pass in parts, its whole use (its meter colours
-// by the part in use, which is what blocks); a 5-hour limit's use.
+// The figure a limit row writes on its meter instead of in its text: a 5-hour limit's use.
 function meterFigure(l) {
-  const w = passParts(l);
-  if (w) return { fill: w.ticket_pct, label: t("lim.used_pct", { v: nf0.format(Math.floor(w.ticket_pct)) }) };
   if (l.kind === "5h_limit" && !l.weeks && l.current != null) return { fill: l.pct, label: t("lim.used_pct", { v: nf0.format(l.current) }) };
   return null;
 }
@@ -482,11 +467,9 @@ function limitValue(l, onMeter) {
   const f = l.unit === "usd" ? fmtUsd : l.unit === "pct" ? (v) => t("lim.pts", { v: nfFix(1).format(v) }) : fmtNum;
   return `${l.no_live_data ? t("lim.est_nolive_prefix") : l.estimated ? t("lim.est_prefix") : ""}${f(l.current || 0)} / ${f(l.limit)}${reset}`;
 }
-// A ticket's weekly limit: the whole ticket's use and its time left; a pass in parts, only its time left, its figures
-// being on the bars (the part in use's on the split bar, the whole pass's on its meter).
+// A pass's weekly limit: the whole pass's use and its time left.
 function weeksValue(w) {
-  if (w.weeks.length === 1) return t("lim.ticket_used", { pct: t("lim.pct", { v: nf0.format(Math.floor(w.ticket_pct)) }), left: fmtDur(w.ends_in) });
-  return t("lim.pass_left", { left: fmtDur(w.ends_in) });
+  return t("lim.ticket_used", { pct: t("lim.pct", { v: nf0.format(Math.floor(w.ticket_pct)) }), left: fmtDur(w.ends_in) });
 }
 function limitValueTip(l) {
   if (l.kind === "allowed_models") return "";
@@ -514,13 +497,11 @@ function limitsCompact(ls, oneWeek) {
   if (!ls.length) return `<span class="muted">${t("lim.none")}</span>`;
   return ls.map((l) => oneWeek && l.kind === "weekly_limit" ? { ...l, kind: "ticket_limit" } : l).map((l) => {
     const tip = [esc(limitValue(l)), limitValueTip(l)].filter(Boolean).join("<br>");
-    // A pass in parts: the whole pass's use, coloured by the part in use's (its own use is on the split bar).
-    const w = passParts(l);
-    const shown = w ? w.ticket_pct : l.pct;
+    const shown = l.pct;
     const back = l.used_up ? ` · ${esc(t("pass.used_up"))}` : l.exceeded && l.reset_in ? ` · ${esc(t("lim.back_in", { d: fmtHM(l.reset_in) }))}` : "";
     const v = l.kind === "allowed_models" || l.skipped || l.pct == null ? esc(limitValue(l)) : `${nf0.format(Math.round(Math.min(100, shown)))}${PCT}${back}`;
     const held = l.exceeded && !l.used_up && l.kind !== "allowed_models";   // what holds requests back now
-    return `<div class="pass-use${held ? " held" : ""}"><span>${tipT(esc(limitLabel(l)), `kind:${l.kind}`)}${held ? limitHit(l.reset_in) : ""}</span><span class="muted num">${tipH(v, tip)}</span>${l.kind === "allowed_models" || l.skipped ? "" : meterShown(l, w ? { fill: shown } : null)}</div>`;
+    return `<div class="pass-use${held ? " held" : ""}"><span>${tipT(esc(limitLabel(l)), `kind:${l.kind}`)}${held ? limitHit(l.reset_in) : ""}</span><span class="muted num">${tipH(v, tip)}</span>${l.kind === "allowed_models" || l.skipped ? "" : meterShown(l, null)}</div>`;
   }).join("");
 }
 
@@ -1010,27 +991,10 @@ function othersGrid(cards) { return cards ? `<h4 class="pass-others">${t("pass.o
 function userLimitsCard(me, tk, order, trial = "") {
   if (me.paused) return `<div class="card"><h3>${t("ov.your_limits")}</h3><div class="ticket">${t("ov.paused")}</div>${othersGrid(trial)}</div>`;
   const c = tk && tk.current;
-  // A ticket over before the weekly reset (a day ticket, say) has nothing weekly about it for its holder: no refill
-  // date, no weekly wording, just the ticket's own use.
-  const oneWeek = !!c && c.week_known && (c.serving_end || c.effective_end) <= c.week_end;
-  // A pass across a reset is in parts: how it splits, as the order dialog drew it, each part's use filled in, so a
-  // used-up part reads as such. Nothing about it is weekly for its holder (the account's week is not theirs): its limit
-  // reads as the pass's use, and each split as the next part's start.
-  const tw = ((me.limits || []).find((l) => l.kind === "weekly_limit" && l.weeks) || {}).weeks;
-  // The pass the parts are of: the one serving requests (the one in use, with several), as tw measures it.
-  const sp = (c && c.passes && c.passes.length > 1 && c.passes.find((p) => p.serving || p.held)) || c;
-  // A day pass across a reset borrows its next part as it needs it (2026-10-30), so it reads as one allowance: no split.
-  const dayAcross = !!sp && !!tw && tw.weeks.length > 1 && sp.length === "day";
-  const inParts = !!sp && !!tw && tw.weeks.length > 1 && !dayAcross;
-  const days = sp ? (sp.effective_end - sp.starts_at) / 86400 : 0;
-  const cur = inParts ? tw.weeks.findIndex((x) => x.state === "current") : -1;
-  // Each split's time: the current part ends at the week's end, the others a week apart from it.
-  const resets = inParts ? tw.weeks.slice(0, -1).map((x, i) => c.week_end + (i - cur) * 7 * 86400) : [];
-  const partName = (i) => t("ov.part_n", { n: t(`ord.nth.${i + 1}`).toLowerCase() });   // as splitTerms names them
-  const nextPart = inParts && cur >= 0 && cur < tw.weeks.length - 1 ? { name: partName(cur + 1), prev: partName(cur), at: resets[cur] } : null;
-  const split = inParts ? `<div class="muted">${splitTerms({ p: tw.weeks.map((x) => x.share), starts_at: sp.starts_at }, "p", days, partUse(tw, resets))}</div>` : "";
-  const noWeek = oneWeek || inParts || dayAcross;
-  // A day pass's end and second part read as time from now: its dates are hours away.
+  // A pass is one allowance whatever Anthropic's weekly reset it crosses (2026-12-25): nothing weekly about it for its
+  // holder (the account's week is not theirs), so its limit reads as the pass's own use and it ends on a date.
+  const noWeek = true;
+  // A day pass's end reads as time from now: its date is hours away.
   const short = !!c && c.effective_end - c.starts_at <= 2 * 86400;
   const fromNow = (ts) => fmtDur(Math.max(0, ts - Date.now() / 1000 - (S.tkSkew || 0)));
   const open = !!order && (order.status === "new" || order.status === "contacted");
@@ -1050,20 +1014,19 @@ function userLimitsCard(me, tk, order, trial = "") {
   const no = passNumbers(c);
   const hero = inUse ? `<div class="pass-hero${inUse.held ? " held" : ""}" data-pass="${inUseAt}"><div class="pass-card-head"><b>${passNo(no[inUseAt])}${tierName(inUse.tier, inUse.label)} (${passLen(inUse)})</b>
       ${inUse.held ? pausedChip(inUse) : `<span class="badge state-active">${t("pass.serving")}</span>`}<span class="muted pass-hero-left">${passLeft(inUse.effective_end)}</span></div>
-      ${split}${limitsCompact(me.limits, noWeek)}${passTokens(inUse)}${inUse.bought_at ? `<div class="pass-bought">${t("pass.bought", { date: fmtShort(inUse.bought_at) })}</div>` : ""}</div>` : "";
+      ${limitsCompact(me.limits, noWeek)}${passTokens(inUse)}${inUse.bought_at ? `<div class="pass-bought">${t("pass.bought", { date: fmtShort(inUse.bought_at) })}</div>` : ""}</div>` : "";
   const ticket = !tk || !tk.gated ? othersGrid(trial) : multi ? `<div class="ticket">
       <div class="ticket-head"><div class="muted">${t("pass.list", { btn: `<span class="btn small btn-ref">${t("pass.pin")}</span>` })}</div><div class="row-actions">${renew}</div></div>
       ${hero}${passList(c, no, trial)}${extras}</div>`
     : c ? `<div class="ticket">
       <div class="ticket-head"><div>${c.trial ? `<b>${t("trial.title")}</b> <span class="muted">${tierName(c.tier, c.label)}</span>` : t("ov.ticket_line", { label: tierName(c.tier, c.label) })}${c.upgraded_from ? ` <span class="muted">${t("up.from", { label: tierName(c.upgraded_from.tier, c.upgraded_from.label) })}</span>` : ""}</div><div class="row-actions">${renew}</div></div>
-      <div class="muted">${short ? t("ov.ends_in", { d: fromNow(c.effective_end) }) : t("ov.ends", { date: fmtDate(c.effective_end) })}${c.bonus_days ? ` <span class="badge">${plural("ov.bonus_days", c.bonus_days, { n: nf0.format(c.bonus_days) })}</span>` : ""}${nextPart ? ` · ${t("ov.part_starts_in", { part: nextPart.name, d: fromNow(nextPart.at) })}`
-        : noWeek ? "" : ` · ${c.week_known ? t("ov.week_ends", { date: fmtDate(c.week_end) }) : t("ov.week_unknown")}`}</div>
-      ${split}${passTokens(c)}${extras}
+      <div class="muted">${short ? t("ov.ends_in", { d: fromNow(c.effective_end) }) : t("ov.ends", { date: fmtDate(c.effective_end) })}${c.bonus_days ? ` <span class="badge">${plural("ov.bonus_days", c.bonus_days, { n: nf0.format(c.bonus_days) })}</span>` : ""}</div>
+      ${passTokens(c)}${extras}
       ${tk.queued ? `<div class="muted">${t("ov.next", { label: tierName(tk.queued.tier, tk.queued.label), date: fmtDate(tk.queued.starts_at) })}</div>` : ""}${othersGrid(trial)}</div>`
     : tk.queued ? `<div class="ticket">${t("ov.next_starts", { label: tierName(tk.queued.tier, tk.queued.label), date: fmtDate(tk.queued.starts_at) })}${othersGrid(trial)}</div>`
     : `<div class="ticket">${t("ov.ticket_ended")} ${t("ov.buy_below")}</div>`;
   return `<div class="card"><h3>${multi ? t("ov.your_passes") : c ? t("ov.your_ticket") : t("ov.your_limits")}</h3>
-    <p class="sub">${c ? (nextPart ? t("ov.ticket_sub_parts", { part: nextPart.name, prev: nextPart.prev, d: fromNow(nextPart.at) }) : t(noWeek ? "ov.ticket_sub_one" : "ov.ticket_sub")) : t("ov.limits_sub", { served: tipT(t("ov.served"), "served") })}</p>
+    <p class="sub">${c ? t("ov.ticket_sub_one") : t("ov.limits_sub", { served: tipT(t("ov.served"), "served") })}</p>
     ${ticket}${passTimeline(tk, inUseAt, no)}${inUse ? "" : limitsBlock(me.limits, noWeek, true)}</div>`;
 }
 // The user's live passes over time, when there is more than one: a row per pass, numbered as its card is, with a bar
@@ -1271,11 +1234,11 @@ function orderFormHtml(p, tier, len, email, payL, pay, manual, start) {
         ${orderButtons(manual, payBtn)}</div>
     </form>`;
 }
-// The order's terms as one paragraph: when it starts and how it splits, the 5-hour cap and VAT, then the split bar.
-// `after`: queued behind the buyer's current passes, so the split is the account's plain weekly one.
+// The order's terms as one paragraph: when it starts and how long it lasts, the 5-hour cap and VAT.
+// `after`: queued behind the buyer's current passes.
 function orderTerms(p, tier, len, start, after) {
   const tail = ` ${t("ord.terms_l3")}${p.vat_percent ? ` ${t("pay.vat", { pct: fmtNum(p.vat_percent) })}` : ""}`;
-  return splitOrGeneral(start && !after ? start.splitNow : p.week_split, len, tier.lengths[len].days, after, tail);
+  return splitOrGeneral(len, after, tail);
 }
 // ZarinPal refuses a StartPay without a Referer from the registered domain, and every page here is no-referrer.
 function goPay(url) {
@@ -1297,7 +1260,7 @@ async function payLinkDialog(code, tk) {
   if (r.state !== "open") return openDialog(`<h3>${t("pl.title")}</h3><p>${payLinkMsg(r)}</p><p><button class="btn primary" data-close>${t("app.ok")}</button></p>`);
   const tier = tk && tk.prices && tk.prices.tiers.find((x) => x.tier === r.tier);
   const after = !!(tk && tk.current && !tk.replaces);
-  const terms = tier && tier.lengths[r.length] ? orderTerms(tk.prices, tier, r.length, after ? { date: tk.next_start, splitNow: tk.split_now } : null, after) : "";
+  const terms = tier && tier.lengths[r.length] ? orderTerms(tk.prices, tier, r.length, after ? { date: tk.next_start } : null, after) : "";
   const price = esc(money(r.amount, r.currency));
   const d = openDialog(`<h3>${t("ord.title", { what: t("ord.what", { label: tierName(r.tier, r.label), len: lengthName(r.length) }) })}</h3>
     <p class="order-price"><b>${price}</b></p><p class="muted">${t("pl.pay_by", { date: esc(fmtDate(r.pay_by)) })}</p>
@@ -1482,7 +1445,7 @@ function wireOrdering(root, tk, order) {
       const list = pl.querySelector(".tier-list:not([hidden])"), r = list && list.querySelector("input:checked");
       const tier = r && prices.tiers.find((x) => x.tier === r.value);
       // A used-up ticket's replacement starts now either way: no choice to offer.
-      const c = tk.current, start = c && !tk.replaces ? { date: tk.next_start, splitNow: tk.split_now } : null;
+      const c = tk.current, start = c && !tk.replaces ? { date: tk.next_start } : null;
       if (tier) orderDialog(prices, tier, list.dataset.len, tk.pay, tk.terms_version, tk.manual, start);
     };
   };
@@ -1930,8 +1893,8 @@ function grantDialog(users, pre = null) {
   };
   const refresh = async () => {
     $("#grant-err", d).textContent = "";
-    // A day pass is one allowance whatever reset it crosses (2026-10-30): no parts to mention, as in the order dialog.
-    if (!pre) $("#grant-terms-l1", d).innerHTML = t(f.length.value === "day" ? "ord.split_open" : "ord.terms_l1");
+    // A pass is one allowance whatever reset it crosses (2026-12-25): no parts to mention, as in the order dialog.
+    if (!pre) $("#grant-terms-l1", d).innerHTML = t("ord.split_open");
     try {
       preview = await api("/api/admin/tickets/preview", { method: "POST", body: { user: +f.user.value, tier: f.tier.value, length: f.length.value, currency: f.currency.value, start_now: f.start_now.checked, over_5h: f.over_5h.checked, over_end: f.over_end.checked, over_week: f.over_week.checked, ...(chosen ? { account: chosen } : {}), ...(pre ? { order_id: pre.order_id } : {}) } });
     } catch (e) { preview = null; $("#grant-preview", d).innerHTML = `<p class="muted">${esc(e.message)}</p>`; $("#grant-limits", d).innerHTML = ""; return; }

@@ -237,9 +237,7 @@ const I18N = {
     "lim.resets_in_only": "resets in {d}",
     "lim.not_measured": "not measured right now",
     "lim.used_pct": "{v}% used",
-    "lim.part_ended": "Ended",
     "lim.pct": "{v}%",
-    "lim.pass_left": "expires in {left}",
     "lim.back_in": "back in {d}",
     "lim.ticket_used": "{pct} of pass ({left} left)",
     "lim.sep": " · ",
@@ -415,8 +413,6 @@ const I18N = {
     "ov.ends": "Ends {date}",
     "ov.bonus_days.one": "+{n} day bonus",
     "ov.bonus_days.other": "+{n} days bonus",
-    "ov.week_ends": "Weekly allowance refills {date}",
-    "ov.week_unknown": "Weekly split unavailable right now.",
     "ov.bonus_share": "Bonus: +{share} allowance until {date}",
     "ov.bonus_extra_days.one": "Bonus: +{n} day",
     "ov.bonus_extra_days.other": "Bonus: +{n} days",
@@ -435,12 +431,7 @@ const I18N = {
     "ov.buy_below": "Buy a new one below.",
     "ov.no_ticket": "No active pass yet",
     "ov.no_ticket_sub": "Your usage and limits show here once you have a pass. Pick one below.",
-    "ov.ticket_sub": "You can use up to a set amount in every 5 hours. Each week you also get a share of your pass to use whenever you like; whatever is left at the weekly reset is lost, and next week's share starts.",
     "ov.ticket_sub_one": "You can use up to a set amount in every 5 hours, and the whole pass whenever you like until it ends.",
-    "ov.ticket_sub_parts": "You can use up to a set amount in every 5 hours. Your pass moves into its {part} in {d}; whatever is left of the {prev} then is lost.",
-    "ov.part_n": "{n} part",
-    "ov.in_d": "in {d}",
-    "ov.part_starts_in": "The {part} starts in {d}",
     "ov.ends_in": "Ends in {d}",
     "ov.limits_sub": "Resets a window-length after the first request; {served}.",
     "ov.served": "the request that crosses a limit is still served",
@@ -840,17 +831,9 @@ const I18N = {
     "ord.email": "Your email",
     "ord.message": "Message (optional)",
     "ord.message_ph": "Anything the admin should know",
-    "ord.terms_l1": "Your pass is usable at your own pace until it ends. Your allowance renews on a fixed weekly schedule, so a pass that runs past it is used in parts; whatever is left of a part when the next one starts is lost.",
-    "ord.split": "Your allowance renews on a fixed weekly schedule, so your pass is used in {n} parts. Whatever is left of a part when the next one starts is lost.",
-    "ord.split_one": "Your whole pass is usable until {date}.",
     "ord.split_open": "Your whole pass is usable until it ends.",
     "ord.term_now": "Starts as soon as it's paid or approved and lasts {len}.",
     "ord.term_after": "Starts when your current passes run out and lasts {len}.",
-    "ord.bar_start": "start",
-    "ord.bar_end": "end",
-    "ord.split_week": "{n} part: {pct}",
-    "ord.nth.1": "First", "ord.nth.2": "Second", "ord.nth.3": "Third", "ord.nth.4": "Fourth", "ord.nth.5": "Fifth",
-    "num.2": "two", "num.3": "three", "num.4": "four", "num.5": "five", "num.6": "six",
     "ord.terms_l3": "You can use up to a set amount in every 5 hours.",
     "ord.terms_accept": "I accept the terms",
     "ord.terms_needed": "Please accept the pass terms to order.",
@@ -1655,9 +1638,7 @@ const I18N = {
     "lim.resets_in_only": "{d} مانده تا ریست",
     "lim.not_measured": "فعلاً سنجیده نمی‌شود",
     "lim.used_pct": "{v}٪ مصرف‌شده",
-    "lim.part_ended": "تمام شده",
     "lim.pct": "{v}٪",
-    "lim.pass_left": "{left} مانده تا انقضا",
     "lim.back_in": "{d} دیگر دوباره قابل استفاده",
     "lim.ticket_used": "{pct} از بسته ({left} مانده)",
     "lim.sep": " · ",
@@ -1833,8 +1814,6 @@ const I18N = {
     "ov.ends": "پایان: {date}",
     "ov.bonus_days.one": "+{n} روز پاداش",
     "ov.bonus_days.other": "+{n} روز پاداش",
-    "ov.week_ends": "سهم هفتگی در {date} تازه می‌شود",
-    "ov.week_unknown": "تقسیم هفتگی فعلاً در دسترس نیست.",
     "ov.bonus_share": "پاداش: +{share} سهم تا {date}",
     "ov.bonus_extra_days.one": "پاداش: +{n} روز",
     "ov.bonus_extra_days.other": "پاداش: +{n} روز",
@@ -1853,12 +1832,7 @@ const I18N = {
     "ov.buy_below": "یک بسته تازه از پایین بخرید.",
     "ov.no_ticket": "هنوز بسته فعالی ندارید",
     "ov.no_ticket_sub": "مصرف و محدودیت‌های شما وقتی بسته داشته باشید اینجا نمایش داده می‌شود. یکی را از پایین انتخاب کنید.",
-    "ov.ticket_sub": "در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید. هر هفته هم سهمی از بسته‌تان دارید که هر وقت خواستید مصرفش می‌کنید؛ هر چه تا ریست هفتگی مصرف نشود از بین می‌رود و سهم هفته بعد شروع می‌شود.",
     "ov.ticket_sub_one": "در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید، و کل بسته را هر وقت خواستید تا پایانش.",
-    "ov.ticket_sub_parts": "در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید. بسته شما {d} دیگر وارد {part} می‌شود؛ هر چه از {prev} تا آن زمان مصرف نشود از بین می‌رود.",
-    "ov.part_n": "قسمت {n}",
-    "ov.in_d": "{d} دیگر",
-    "ov.part_starts_in": "{part} {d} دیگر شروع می‌شود",
     "ov.ends_in": "{d} تا پایان",
     "ov.limits_sub": "یک بازه بعد از اولین درخواست صفر می‌شود؛ {served}.",
     "ov.served": "درخواستی که از محدودیت بگذرد همچنان انجام می‌شود",
@@ -2258,17 +2232,9 @@ const I18N = {
     "ord.email": "ایمیل شما",
     "ord.message": "پیام (اختیاری)",
     "ord.message_ph": "هر چه ادمین باید بداند",
-    "ord.terms_l1": "بسته‌تان را تا پایانش با سرعت خودتان مصرف می‌کنید. سهمیه شما طبق یک برنامه هفتگی ثابت تازه می‌شود، برای همین بسته‌ای که از آن زمان بگذرد در چند قسمت مصرف می‌شود؛ هر چه از یک قسمت تا شروع قسمت بعد مصرف نشود از بین می‌رود.",
-    "ord.split": "سهمیه شما طبق یک برنامه هفتگی ثابت تازه می‌شود، برای همین بسته شما در {n} قسمت مصرف می‌شود. هر چه از یک قسمت تا شروع قسمت بعد مصرف نشود از بین می‌رود.",
-    "ord.split_one": "کل بسته شما تا {date} قابل استفاده است.",
     "ord.split_open": "کل بسته شما تا پایانش قابل استفاده است.",
     "ord.term_now": "به‌محض پرداخت یا تأیید شروع می‌شود و {len} اعتبار دارد.",
     "ord.term_after": "پس از تمام شدن بسته‌های فعلی شروع می‌شود و {len} اعتبار دارد.",
-    "ord.bar_start": "شروع",
-    "ord.bar_end": "پایان",
-    "ord.split_week": "قسمت {n}: {pct}",
-    "ord.nth.1": "اول", "ord.nth.2": "دوم", "ord.nth.3": "سوم", "ord.nth.4": "چهارم", "ord.nth.5": "پنجم",
-    "num.2": "دو", "num.3": "سه", "num.4": "چهار", "num.5": "پنج", "num.6": "شش",
     "ord.terms_l3": "در هر ۵ ساعت تا سقف مشخصی می‌توانید مصرف کنید.",
     "ord.terms_accept": "شرایط را می‌پذیرم",
     "ord.terms_needed": "برای سفارش، شرایط بسته را بپذیرید.",
@@ -2879,73 +2845,11 @@ function trialLen(min) {
   return min % 60 ? plural("trial.min", min, { n: f.format(min) }) : plural("trial.hr", min / 60, { n: f.format(min / 60) });
 }
 
-// The order terms' line on how a `days`-long ticket of `len` splits across Anthropic's weeks, from the price list's
-// week_split (fractions of the ticket per week): each piece named for its week (a ticket under a week: first and
-// second part) with its share. Whole percents: "rough" is the promise. "" without quota data. Never a weekly reset's
-// date: that is the account's, not the buyer's. Several pieces are also drawn as a bar, each segment as long as its
-// share, labelled with its name and percent (a narrow one with the percent only, a sliver with neither), with only
-// the ticket's start and end marked with their date and time. `tail`: text that follows the sentence, before the bar. `use` (a running pass's,
-// {pcts, cur, labels, resets}): each piece's use in percent filled into its segment, its `labels` entry written in it
-// (the part in use's percent, an ended part's "ended"), and each split marked with its time (`resets`), a split near an end with its time a row lower.
 // The order terms' first line: when the pass starts and how long it lasts, never a date (the start is the approval,
-// so any date is a guess; `after`: queued behind the buyer's current passes), then the split, else (no quota data)
-// for anything longer than a day the general line.
-function splitOrGeneral(ws, len, days, after, tail = "") {
-  const head = t(after ? "ord.term_after" : "ord.term_now", { len: t(`price.1_${len}`) });
-  const parts = ws && ws[len];
-  if (parts && parts.length === 1) return `${head}${tail}`;
-  const split = splitTerms(ws, len, days, undefined, tail);
-  return split ? `${head} ${split}` : `${head}${len === "day" ? "" : ` ${t("ord.terms_l1")}`}${tail}`;
-}
-function splitTerms(ws, len, days, use, tail = "") {
-  const parts = ws && ws[len];
-  if (!parts || !parts.length || !days) return "";
-  const pct = (v) => (v > 0 && v < 0.01 ? `<${new Intl.NumberFormat(LOC, { style: "percent" }).format(0.01)}`
-    : new Intl.NumberFormat(LOC, { style: "percent", maximumFractionDigits: 0 }).format(v));
-  const when = (ts) => new Date(ts * 1000).toLocaleString(LOC, { weekday: "long", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  const end = ws.starts_at + days * 86400;
-  if (parts.length === 1) return `${t("ord.split_one", { date: when(end) })}${tail}`;
-  // A ticket under a week crosses one reset at most: its two parts are named first and second, not as weeks.
-  const name = (v, i) => t("ord.split_week", { n: t(`ord.nth.${i + 1}`), pct: pct(v) });   // parts, never weeks: the buyer bought a length
-  const label = (v, i) => (v >= 0.2 ? name(v, i) : v >= 0.1 ? pct(v) : "&nbsp;");
-  const fill = (i) => {
-    if (!use) return "";
-    const f = Math.min(100, Math.max(0, use.pcts[i] || 0));
-    // Past the fill's end, or inside it, end-aligned, once it nears the segment's end; none in a segment too narrow for it.
-    const l = use.labels[i];
-    const text = !l || parts[i] < 0.15 ? "" : f > 70 ? `<q class="in" style="inset-inline-end:calc(${(100 - f).toFixed(1)}% + 6px)">${l}</q>`
-      : `<q style="inset-inline-start:calc(${f.toFixed(1)}% + 6px)">${l}</q>`;
-    return `<u style="width:${f.toFixed(1)}%"></u>${text}`;
-  };
-  const bar = parts.map((v, i) => `<span style="flex-grow:${v}"><b>${label(v, i)}</b><i style="--c:var(--s${i % 5 + 1})">${fill(i)}</i></span>`).join("");
-  const short = (ts) => {   // date over time
-    const d = new Date(ts * 1000);
-    return `${d.toLocaleDateString(LOC, { weekday: "short", month: "short", day: "numeric" })}<br>${d.toLocaleTimeString(LOC, { hour: "2-digit", minute: "2-digit" })}`;
-  };
-  const mark = (at, ts, cls, timeOnly, text) => `<em class="${cls}" style="inset-inline-start:${(at * 100).toFixed(2)}%"><small>${text || (timeOnly
-    ? new Date(ts * 1000).toLocaleTimeString(LOC, { hour: "2-digit", minute: "2-digit" }) : short(ts))}</small></em>`;
-  const day = (ts) => new Date(ts * 1000).toDateString();
-  let at = 0;
-  // A running pass's resets, else an order's (the account's weekly resets inside its length).
-  const resets = use ? use.resets : ws.resets && ws.resets.filter((r) => r > ws.starts_at && r < end);
-  const splits = !resets ? "" : parts.slice(0, -1).map((v, i) => {
-    at += v;
-    // A split on the start's or end's day gives its time only: the date is already there.
-    const r = resets[i];
-    // Near an end, its time goes under that end's, aligned with it, and the tick stays at the split.
-    if (!r) return "";
-    const only = !!use && (day(r) === day(ws.starts_at) || day(r) === day(end));   // an order's ends show no date
-    const rel = use && use.rel && use.rel[i];   // a running pass's split as time from now: the account's clock time means nothing to its holder
-    const near = use ? 0.15 : 0.12;   // an order's ends are one short word: its split can sit closer to them
-    if (at >= near && at <= 1 - near) return mark(at, r, "", only, rel);
-    const edge = at < near ? "start" : "end";
-    return `<em class="tick" style="inset-inline-start:${(at * 100).toFixed(2)}%"></em>${mark(edge === "start" ? 0 : 1, r, `low notick edge-${edge}`, only, rel)}`;
-  }).join("");
-  // An order's bar marks its ends by name, their dates hanging on when it is approved; its splits are the account's
-  // resets, fixed whenever it starts.
-  const ends = use ? mark(0, ws.starts_at, "edge-start") + mark(1, end, "edge-end") + splits
-    : mark(0, 0, "edge-start", false, t("ord.bar_start")) + mark(1, 0, "edge-end", false, t("ord.bar_end")) + splits;
-  return `${t("ord.split", { n: t(`num.${parts.length}`) })}${tail}<span class="split-bar${use ? " use" : ""}" aria-hidden="true">${bar}${ends}</span>`;
+// so any date is a guess; `after`: queued behind the buyer's current passes). A pass is one allowance whatever
+// weekly reset it crosses (2026-12-25), so there is no split to add. `tail`: text that follows.
+function splitOrGeneral(len, after, tail = "") {
+  return `${t(after ? "ord.term_after" : "ord.term_now", { len: t(`price.1_${len}`) })}${tail}`;
 }
 
 // data-i18n="key" sets an element's innerHTML (dictionary markup is trusted); data-i18n-attr="placeholder:key;title:key"

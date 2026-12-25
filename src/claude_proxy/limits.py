@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 
 from . import db, quota, tickets, trials
-from .capacity import (_capacity, _carries, _legacy_debt, _pass_cap, _week_use, _weighted_since, fresh, move_add_back, pass_left,
+from .capacity import (_capacity, _carries, _pass_cap, _weighted_since, fresh, move_add_back, pass_left, pass_total,
                        room, write_week_use)
 from .config import Config
 from .forwarder import COUNT_TOKENS_PATH
@@ -396,66 +396,37 @@ def pick(conn, cfg: Config, user_id: int, now: float, run: list[dict] | None = N
 
 
 def ticket_weeks(conn, cfg: Config, user_id: int, now: float, current: LimitState | None = None, picked=None) -> dict | None:
-    """For the statusline: the serving pass's use of each Anthropic week it spans and of the whole pass, e.g.
-    {"weeks": [{"pct": 57.0, "state": "current", "share": 0.43}, {"pct": 0.0, "state": "future", "share": 0.57}],
-    "ticket_pct": 30.0, "ends_in": 3600, "length": "week"} (seconds until the pass ends; share: the piece's part of the pass). Each week's piece is measured as share_7d measures the current one (`current`,
-    that state, is reused for it), at today's rate and capacity. None without a pass, a known week or a rate.
+    """For the statusline: the serving pass's use, a pass being one allowance (2026-12-25), e.g.
+    {"weeks": [{"pct": 57.0, "state": "current", "share": 1.0}], "ticket_pct": 30.0, "ends_in": 3600, "length": "week"}
+    (seconds until the pass ends). The one entry is the pass's weekly meter as share_7d measures it (`current`, that
+    state, is reused for it), the whole pass's use in `ticket_pct`. None without a pass, a known week or a rate.
     `picked`: pick's answer when the caller has it already."""
     t = (picked or pick(conn, cfg, user_id, now))[0]   # the serving pass, or the stopped one that frees up soonest
     return pass_weeks(conn, cfg, t, now, current) if t is not None else None
 
 
 def pass_weeks(conn, cfg: Config, t: dict, now: float, current: LimitState | None = None) -> dict | None:
-    """ticket_weeks for one pass, `t`: each Anthropic week it spans and its whole use. `current`: its share_7d state now,
-    else measured from its tokens. None without a known week or a rate."""
+    """ticket_weeks for one pass, `t`: one entry whatever the pass crosses. `pct` is the use of what the pass may use
+    this week (account points: current.current over current.limit); `ticket_pct` the use of its whole allowance, in
+    pass points: what it had used before this week (its total less pass_left) plus this week's use. `current`: its
+    share_7d state now, else measured from its tokens. None without a known week or a rate."""
     week = tickets.week_bounds(conn, cfg, now, account=t["account"])
     if week is None:
         return None
-    user_id = t["user_id"]
-    rate = quota.observed_rate(conn, cfg.pricing, "7d", now, account=t["account"])
-    capacity = _capacity(quota.attribution_cached(conn, cfg.pricing, "7d", now=now, stale_after_s=cfg.quota.stale_after_s,
-                                                  account=t["account"]), now)
-    t_start, t_end = t["starts_at"], t["effective_end"]
-    start = week[0]
-    while start > t_start:
-        start -= 7 * DAY
-    weeks, used_all, limit_all = [], 0.0, 0.0
-    while start < t_end:
-        end = start + 7 * DAY
-        ps, pe = max(start, t_start), min(end, t_end)
-        limit = _pass_cap(conn, t, ps, pe, now) * capacity / 100
-        state = "past" if end <= now else "future" if start > now else "current"
-        if state == "future":
-            used = 0.0
-        elif state == "current" and current is not None and current.current is not None:
-            used = current.current
-        elif rate:
-            used = _weighted_since(conn, cfg, user_id, ps, min(pe, now), t["id"]) / rate
-        else:
-            return None
-        # What it borrowed from this week in the last (2026-10-30 spec, §3); a future week, what the current one has taken.
-        debt = _legacy_debt(conn, cfg, t, start, capacity, now) if state != "future" else weeks[-1]["took"] if weeks else 0.0
-        own = max(0.0, limit - debt)
-        if t["length"] != "day" or end >= t_end:   # only a day pass borrows
-            took = 0.0
-        elif state == "past":   # as recorded then (the next part's debt), so the parts agree whatever the rate did since
-            took = _legacy_debt(conn, cfg, t, end, capacity, now)
-        else:
-            took = max(0.0, used - own)
-        meter = current.limit if state == "current" and current is not None and current.limit else own + took
-        pct = 100.0 if state == "past" or not meter else 100.0 * used / meter   # an ended part is spent: what it left is gone
-        weeks.append({"pct": pct, "state": state, "limit": limit, "debt": debt, "took": took})
-        # An ended part counts its whole piece (and what it took): what it left unspent is gone, so the whole reaches
-        # 100% exactly when the pass can serve no more, whatever today's rate makes of the past. A part still running
-        # counts at most its piece.
-        spent = own + took if state == "past" else min(used, own + took)
-        used_all, limit_all = used_all + spent, limit_all + limit
-        start = end
-    for w in weeks:   # each part as it is spent: its own piece, less what the week before took from it, plus what it took
-        w["share"] = max(0.0, w.pop("limit") - w.pop("debt") + w.pop("took")) / limit_all if limit_all else 0.0
-    # At most 100: a day pass's last request can take past what its next part holds.
-    return {"weeks": weeks, "ticket_pct": min(100.0, 100.0 * used_all / limit_all) if limit_all else 100.0, "ends_in": max(0, int(t_end - now)),
-            "length": t["length"]}
+    if current is None or current.current is None:
+        current = _ticket_7d(conn, cfg, t, now, borrow=True)
+    if current.current is None or not current.capacity:
+        return None
+    u = current.current * 100 / current.capacity   # this week's use, in pass points
+    total = pass_total(conn, t)
+    left = pass_left(conn, cfg, t, week[0], now)
+    # A pass moved during this piece counts what it used before the move in this week's use already (_ticket_7d's add-back).
+    c7, _, _ = _carry(conn, t, max(week[0], t["starts_at"]))
+    u -= move_add_back(conn, t, max(week[0], t["starts_at"]), c7) * 100 / current.capacity
+    pct = 100.0 * current.current / current.limit if current.limit else 100.0
+    ticket_pct = min(100.0, 100.0 * (total - left + u) / total) if total else 100.0
+    return {"weeks": [{"pct": pct, "state": "current", "share": 1.0}], "ticket_pct": ticket_pct,
+            "ends_in": max(0, int(t["effective_end"] - now)), "length": t["length"]}
 
 
 def ticket_states(conn, cfg: Config, user_id: int, now: float, run: list[dict] | None = None) -> list[LimitState]:
