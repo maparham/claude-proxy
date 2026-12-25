@@ -735,13 +735,16 @@ async function renderOverview(main) {
   const idle = !!tk && !tk.current && !tk.queued && !(ov.totals["30d"] || tot).requests;
   const open = !!order && (order.status === "new" || order.status === "contacted");
   const ex = ov.exhaustion;
+  // The free trial leads the page: a new user's first sight is the offer, not the "no pass yet" dead end.
+  const trialHtml = held ? "" : trialCard(trial, offer, keys.keys.length ? null : S.install);
   main.innerHTML = `
     <section class="view">
       <h2>${isAdmin() ? t("ov.title_admin") : t("ov.title_user", { name: bdi(S.user.name) })}</h2>
       ${isAdmin() ? `<p class="lede">${t("ov.lede_admin")}</p>` : ""}
       ${banners.join("")}
+      ${trialHtml}
       ${tk ? myOrderCard(order, tk.pay) : ""}
-      ${idle ? (open ? "" : `<div class="card"><h3>${t("ov.no_ticket")}</h3><p class="sub">${t("ov.no_ticket_sub")}</p></div>`) : `${isAdmin() ? usageTiles(ov) : ""}
+      ${idle ? (open || trialHtml ? "" : `<div class="card"><h3>${t("ov.no_ticket")}</h3><p class="sub">${t("ov.no_ticket_sub")}</p></div>`) : `${isAdmin() ? usageTiles(ov) : ""}
       <div class="grid${isAdmin() ? " cols-2" : ""}">
         ${isAdmin() ? `<div class="card"><h3>${t("ov.quota_title")}${tipI("quota")}</h3>
           <p class="sub">${t("ov.quota_sub", { share: tipT(t("ov.est_share"), "share"), unattributed: tipT(t("ov.not_attributed"), "unattributed") })}</p>
@@ -750,7 +753,6 @@ async function renderOverview(main) {
         </div>` : ""}
         ${isAdmin() ? usersCard() : userLimitsCard(me, tk, order, held ? trialPassCard(trial) : "")}
       </div>`}
-      ${held ? "" : trialCard(trial, offer)}
       ${tk && !tk.current ? priceListCard(tk, order) : ""}
       ${tk ? pastCard(tk) : ""}
       ${isAdmin() ? "" : inviteCard(ref)}
@@ -778,14 +780,18 @@ async function renderOverview(main) {
 // ---------- the free trial (2026-11-14) ----------
 
 // Offered to a user with no pass who never had one: a claim button, then Start now while the claim waits.
-function trialCard(tr, offer) {
+// Shown first on the page, in an accent frame. Once claimed, `install` (given while no computer is connected yet) puts
+// the setup command in the card: the trial starts with the first request, so connecting a computer is the next step.
+function trialCard(tr, offer, install) {
   if (!tr || !(tr.claim || (tr.can_claim && offer))) return "";
   const vars = { len: trialLen(tr.duration_min), tier: tierName(tr.tier, tr.label || tr.tier) };
-  return `<div class="card trial-card" id="trial-card"><h3>${t("trial.title")}</h3>
-    ${tr.claim ? `<p class="sub">${t("trial.waiting", { ...vars, date: fmtDate(tr.claim.expires_at) })}</p>
-      <p><button class="btn primary" id="trial-start">${t("trial.start_btn")}</button></p>`
-    : `<p class="sub">${t("trial.offer", vars)}</p>${tr.turnstile_site_key ? `<div id="trial-ts"></div>` : ""}
-      <p><button class="btn primary" id="trial-claim"${tr.turnstile_site_key ? " disabled" : ""}>${t("trial.claim_btn")}</button></p>`}
+  return `<div class="card trial-card hero" id="trial-card">
+    ${tr.claim ? `<h3>${t("trial.title")}</h3><p class="sub">${t("trial.waiting", { ...vars, date: fmtDate(tr.claim.expires_at) })}</p>
+      ${install ? `<p class="trial-next"><b>${t("trial.next")}</b></p>${installSetup(install)}` : ""}
+      <p><button class="btn${install ? "" : " primary"}" id="trial-start">${t("trial.start_btn")}</button></p>`
+    : `<h3 class="trial-hero-title">${t("trial.hero_title", vars)}</h3><p class="sub">${t("trial.offer", vars)}</p>
+      ${tr.turnstile_site_key ? `<div id="trial-ts"></div>` : ""}
+      <p><button class="btn primary big" id="trial-claim"${tr.turnstile_site_key ? " disabled" : ""}>${t("trial.claim_btn")}</button></p>`}
     <div class="error" id="trial-err"></div></div>`;
 }
 // A waiting claim beside a running or queued pass (an admin's grant): a card among the user's other passes, starting
@@ -823,8 +829,12 @@ function wireTrial(root, tr) {
     const r = await apiPost("/api/me/trial/start", {}, err, start);
     if (r) { infoInline(t("trial.title"), t("trial.started", { date: fmtShort(r.ends_at) })); render(); }
   };
-  // From the home page's "Try free" button: /dashboard?trial=1 brings the card into view once.
-  if (takeTrialParam()) { card.scrollIntoView({ block: "center" }); card.classList.add("flash"); }
+  // From the home page's "Try free" button (/dashboard?trial=1), or the first time the offer shows: brought into view once.
+  const fromHome = takeTrialParam();
+  if (fromHome || (claim && !S.prefs.trialFlashed)) {
+    if (claim) { S.prefs.trialFlashed = true; savePrefs(); }
+    card.scrollIntoView({ block: "center" }); card.classList.add("flash");
+  }
 }
 // True once when the URL carries ?trial=1, which it then drops, whether or not a trial card is shown.
 function takeTrialParam() {

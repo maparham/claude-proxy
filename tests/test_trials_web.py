@@ -142,7 +142,8 @@ def test_trial_card_offers_then_waits(tmp_path):
       trialCard({ can_claim: false, claim: null, duration_min: 60, tier: "lite" }, true),
       trialCard({ can_claim: true, claim: null, duration_min: 60, tier: "lite", turnstile_site_key: "0x" }, true),
       trialCard({ can_claim: true, claim: null, duration_min: 60, tier: "lite" }, false)];""")
-    assert "1 hour on a Lite pass" in out[0] and 'id="trial-claim"' in out[0] and "trial-ts" not in out[0]
+    assert "1 hour of Claude Code, free" in out[0] and "Lite pass" in out[0] and 'id="trial-claim"' in out[0] and "trial-ts" not in out[0]
+    assert "Start now" not in out[0]   # the offer no longer names a button the user can't see yet
     assert "90 minutes" in out[1] and "D99" in out[1] and 'id="trial-start"' in out[1]
     assert out[2] == ""
     assert 'id="trial-ts"' in out[3] and 'id="trial-claim" disabled' in out[3]
@@ -320,3 +321,13 @@ async def test_statusline_names_the_pass_it_measures(env):
         conn.execute("UPDATE users SET pass_pin=? WHERE id=?", (trial, ids["alice"]))
         line = (await c.get("/api/me/status", headers=h)).json()["line"]
     assert line.startswith("alice · Lite free trial · ") and "expires in 0h:59m" in line, line
+
+
+def test_trial_card_shows_setup_after_claim_until_a_computer_is_connected(tmp_path):
+    from tests.test_tickets_web import _app_fn
+    out = _app_fn(tmp_path, ["trialCard", "installSetup"], UI_STUBS + """var copyLabel = () => "copy";
+      var out = [
+      trialCard({ can_claim: false, claim: { expires_at: 99 }, duration_min: 60, tier: "lite", label: "Lite" }, false, { unix: "curl x | sh" }),
+      trialCard({ can_claim: false, claim: { expires_at: 99 }, duration_min: 60, tier: "lite", label: "Lite" }, false, null)];""")
+    assert "Next: connect your computer" in out[0] and "curl x | sh" in out[0] and 'class="btn" id="trial-start"' in out[0]
+    assert "Next:" not in out[1] and 'class="btn primary" id="trial-start"' in out[1]
