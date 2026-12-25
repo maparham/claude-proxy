@@ -64,6 +64,7 @@ def test_a_ticket_with_time_and_use_left_queues_as_before(env):
 def test_a_week_piece_used_up_before_the_reset_is_not_the_ticket_used_up(db):
     """A month ticket's weekly piece refills at the reset: it waits, it is not replaced."""
     conn, cfg, ids = seeded(db)
+    cfg.tickets.borrow_margin_pct = 100          # no borrowing ahead: the piece alone (2026-12-25: any pass may borrow)
     fresh(conn, NOW - 600)
     req(conn, ids["alice"], NOW - 500, i=1000)
     fresh(conn, NOW - 400, util5=1, util7=1)
@@ -87,8 +88,9 @@ def test_a_pass_started_now_runs_beside_the_first_with_limits_of_its_own(env):
     """As if another user held it: the second pass counts only what it served, so it starts with all of its limits.
     The first is at its weekly limit but refills before it ends (not used up), so it keeps running."""
     conn, cfg, ids, t = env
+    cfg.tickets.borrow_margin_pct = 100          # no borrowing ahead: at its piece, it waits for the reset
     conn.execute("UPDATE tickets SET ends_at=? WHERE id=?", (NOW + 4 * DAY, t["id"]))   # past the reset at NOW + 3 days
-    req(conn, ids["alice"], NOW - 200, i=5000)
+    req(conn, ids["alice"], NOW - 200, i=2500)   # past its ~2.145 piece, under its ~2.86 total
     req(conn, ids["alice"], NOW - 190, i=0)
     assert not limits.used_up(conn, cfg, ids["alice"], NOW - 100)
     p = tickets.preview(conn, cfg, user(conn, ids["alice"]), "standard", "week", "USD", NOW - 100, start_now=True)
@@ -115,6 +117,7 @@ def test_the_oldest_pass_serves_first_unless_the_user_pins_another(env):
     """A pinned pass serves first; at a limit it reaches while serving, requests go on to the other pass. Switched to
     while at a limit (pass_pin_hold), requests wait for it instead, until it serves again."""
     conn, cfg, ids, t = env
+    cfg.tickets.borrow_margin_pct = 100          # no borrowing ahead: the piece alone (2026-12-25: any pass may borrow)
     t2 = tickets.grant(conn, cfg, ids["admin"], user(conn, ids["alice"]), "standard", "week", "USD", now=NOW - 100,
                        terms_version="v1", start_now=True)
     assert limits.serving(conn, cfg, ids["alice"], NOW - 50)[0]["id"] == t["id"]
@@ -123,7 +126,7 @@ def test_the_oldest_pass_serves_first_unless_the_user_pins_another(env):
     conn.execute("UPDATE users SET pass_pin_hold=? WHERE id=?", (NOW - 60, ids["alice"]))
     assert limits.evaluate(conn, cfg, ids["alice"], "claude-sonnet-5", "/v1/messages", now=NOW - 50) is None
     assert conn.execute("SELECT pass_pin_hold FROM users WHERE id=?", (ids["alice"],)).fetchone()[0] == 0   # served: let go
-    req(conn, ids["alice"], NOW - 40, i=100000, ticket=t2["id"])   # the pinned one reached its limit: on to the oldest
+    req(conn, ids["alice"], NOW - 40, i=15000, ticket=t2["id"])   # the pinned one reached its ~10.7 piece (of 25): on to the oldest
     assert limits.serving(conn, cfg, ids["alice"], NOW - 30)[0]["id"] == t["id"]
     conn.execute("UPDATE users SET pass_pin_hold=? WHERE id=?", (NOW - 35, ids["alice"]))   # switched to while at its limit
     t_, sts = limits.serving(conn, cfg, ids["alice"], NOW - 30)
@@ -225,6 +228,7 @@ def test_hand_over_changes_nothing_when_the_queued_pass_no_longer_fits(env):
 def test_requests_spill_to_the_next_pass_and_come_back_when_the_first_refills_at_the_reset(db):
     from tests.test_tickets_limits import RESET7, week_snap
     conn, cfg, ids = seeded(db)
+    cfg.tickets.borrow_margin_pct = 100          # no borrowing ahead: the piece alone (2026-12-25: any pass may borrow)
     fresh(conn, NOW - 600)
     req(conn, ids["alice"], NOW - 500, i=1000)
     fresh(conn, NOW - 400, util5=1, util7=1)

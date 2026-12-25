@@ -137,3 +137,155 @@ def test_seed_is_one_shot_so_a_pass_sold_after_deploy_keeps_its_weeks(env):
     t = tickets.get(conn, t["id"])
     assert t["legacy_since"] is None
     assert capacity.pass_left(conn, cfg, t, RESET7 + 7 * DAY, later) == pytest.approx(capacity.pass_total(conn, t) - 0.6)
+
+
+# --- Task 2: limits use the one-allowance rule --------------------------------------------------------------------
+
+from claude_proxy import limits  # noqa: E402
+from claude_proxy.db import create_user  # noqa: E402
+from tests import test_pass_borrow as pb  # noqa: E402
+
+AFTER = RESET7 + 600                                    # ten minutes into the next week
+NEXT_RESET = RESET7 + 7 * DAY
+
+
+@pytest.fixture
+def bw(db):
+    """test_pass_borrow's account: 1000 weighted tokens a point, 1 point used off a pass, before START (RESET7 - 2 h)."""
+    conn, cfg, ids = seeded(db)
+    pb.at(conn, pb.START - 1000, 0)
+    req(conn, ids["alice"], pb.START - 900, i=1000)
+    pb.at(conn, pb.START - 800, 1)
+    return conn, cfg, ids
+
+
+def after_reset(conn, uid=None, t=None, tokens=0, util7=0.0):
+    """The new week [RESET7, NEXT_RESET) reported fresh at AFTER, with `tokens` served on pass `t` before."""
+    pb.at(conn, AFTER - 60, 0, resets=NEXT_RESET)
+    if tokens:
+        req(conn, uid, AFTER - 40, i=tokens, ticket=t["id"])
+        pb.at(conn, AFTER - 30, util7, resets=NEXT_RESET)
+
+
+def week_rows(conn, t):
+    return [tuple(r) for r in conn.execute("SELECT week_end, rate, capacity FROM pass_week_use WHERE ticket_id=?", (t["id"],))]
+
+
+def test_small_first_part_week_pass_uses_its_whole_total_on_an_empty_account(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    pb.use(conn, ids["alice"], t, 100, 1.1)              # 0.1 points, past its 2-hour part of the week
+    assert pb.check(conn, cfg, ids["alice"]) is None
+    assert pb.week(conn, cfg, ids["alice"]).limit == pytest.approx(piece(5, 7 * DAY))
+
+
+def test_unused_piece_carries_into_the_next_week(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    tokens = int(piece(5, 7 * DAY - 2 * 3600) * 1000) + 30    # past its piece of the second week, under its total
+    after_reset(conn, ids["alice"], t, tokens, tokens / 1000)
+    st = pb.week(conn, cfg, ids["alice"], now=AFTER)
+    assert st.limit == pytest.approx(capacity.pass_total(conn, t))   # the whole pass, less the 0 it used in week 1
+    assert pb.check(conn, cfg, ids["alice"], now=AFTER) is None
+
+
+def test_full_account_gives_min_of_piece_and_left(bw):
+    conn, cfg, ids = bw
+    cfg.tickets.borrow_margin_pct = 99
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    total, nxt = capacity.pass_total(conn, t), piece(5, 7 * DAY - 2 * 3600)
+    after_reset(conn, ids["alice"], t, 10, 0.01)          # left > piece: the piece
+    assert pb.week(conn, cfg, ids["alice"], now=AFTER).limit == pytest.approx(min(nxt, total))
+    req(conn, ids["alice"], pb.AT, i=int((total - 1.0) * 1000), ticket=t["id"])   # week 1 used all but 1 point
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, pb.AT)
+    st = pb.week(conn, cfg, ids["alice"], now=AFTER)      # left < piece: what is left
+    assert st.limit == pytest.approx(min(nxt, 1.0)) == pytest.approx(1.0)
+
+
+def test_a_pass_that_used_its_whole_total_is_used_up(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    req(conn, ids["alice"], pb.AT, i=int(capacity.pass_total(conn, t) * 1000) + 1, ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, pb.AT)
+    after_reset(conn)
+    st = pb.week(conn, cfg, ids["alice"], now=AFTER)
+    assert limits.spent(st)
+    d = pb.check(conn, cfg, ids["alice"], now=AFTER)
+    assert d.status == 402 and "used up" in d.body["error"]["message"]
+
+
+def test_a_wobbling_reset_keeps_one_week_record(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"])
+    pb.use(conn, ids["alice"], t, 300, 1.3)
+    assert pb.check(conn, cfg, ids["alice"]) is None
+    req(conn, ids["alice"], pb.AT + 50, i=100, ticket=t["id"])
+    pb.at(conn, pb.AT + 60, 1.4, resets=RESET7 - 30)      # Anthropic reports the reset 30 s earlier now
+    assert pb.check(conn, cfg, ids["alice"], now=pb.AT + 100) is None
+    assert len(week_rows(conn, t)) == 1
+
+
+def test_every_served_request_records_the_week(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    pb.use(conn, ids["alice"], t, 20, 1.02)               # well inside its piece: no borrowing
+    assert pb.check(conn, cfg, ids["alice"]) is None
+    st = pb.week(conn, cfg, ids["alice"])
+    assert st.limit == pytest.approx(pb.OWN)
+    assert week_rows(conn, t) == [(RESET7, pytest.approx(1000.0), pytest.approx(st.capacity))]
+
+
+def test_week_served_on_stale_snapshots_is_recorded(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    req(conn, ids["alice"], pb.AT - 150, i=20, ticket=t["id"])
+    now = pb.AT + cfg.quota.stale_after_s + 1000
+    assert now < RESET7
+    snap(conn, now - 100, 0, "5h", now + 3000)            # the 5-hour report is fresh; the weekly one is stale
+    st = pb.week(conn, cfg, ids["alice"], now=now)
+    assert st.no_live_data
+    assert pb.check(conn, cfg, ids["alice"], now=now) is None
+    assert week_rows(conn, t) == [(RESET7, pytest.approx(1000.0), pytest.approx(st.capacity))]
+
+
+def test_first_request_of_a_week_records_the_rate(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    pb.at(conn, pb.AT - 100, 1)
+    st = pb.week(conn, cfg, ids["alice"])
+    assert st.current == 0 and st.rate is None and st.capacity is not None   # the zero-use early return
+    assert pb.check(conn, cfg, ids["alice"]) is None
+    assert week_rows(conn, t) == [(RESET7, pytest.approx(1000.0), pytest.approx(st.capacity))]
+
+
+def test_borrowing_keeps_bobs_reserved_room(bw):
+    conn, cfg, ids = bw
+    bob, _ = create_user(conn, "bob")
+    t = pb.grant(conn, cfg, ids, ids["alice"])
+    b = pb.grant(conn, cfg, ids, bob, length="week", start=pb.START - DAY)
+
+    def bobs():
+        att = quota.attribution_cached(conn, cfg.pricing, "7d", now=pb.AT, stale_after_s=cfg.quota.stale_after_s,
+                                       account="default")
+        rate = quota.observed_rate(conn, cfg.pricing, "7d", pb.AT, account="default")
+        scale = capacity._capacity(att, pb.AT)
+        week = tickets.week_bounds(conn, cfg, pb.AT, account="default")
+        bb = tickets.get(conn, b["id"])
+        return (capacity.reserved(conn, cfg, "default", week, att, rate, scale, pb.AT, exclude=t["id"]),
+                capacity._own(conn, cfg, bb, [], week, scale, pb.AT))
+
+    pb.at(conn, pb.AT - 200, 1)
+    before = bobs()
+    pb.use(conn, ids["alice"], t, 100, 1.1)               # alice borrows past her 2-hour part
+    assert pb.check(conn, cfg, ids["alice"]) is None
+    assert pb.week(conn, cfg, ids["alice"]).limit > pb.week(conn, cfg, ids["alice"]).own
+    assert bobs() == pytest.approx(before)
+    assert before[1] == pytest.approx(piece(5, DAY + 2 * 3600))
+
+
+def test_day_pass_unused_first_part_carries_into_the_second(bw):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"])
+    tokens = int(pb.NEXT * 1000) + 100                    # past its second part
+    after_reset(conn, ids["alice"], t, tokens, tokens / 1000)
+    assert pb.week(conn, cfg, ids["alice"], now=AFTER).limit == pytest.approx(pb.OWN + pb.NEXT)

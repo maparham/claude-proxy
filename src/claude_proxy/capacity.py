@@ -332,11 +332,11 @@ def _bonuses(conn, ids) -> dict[int, list]:
 
 def _own(conn, cfg, p, bonuses, week, scale, now) -> float:
     """A pass's points of the current week: its piece over the week (share bonuses not yet over counted: an ended
-    one's piece is gone, as _pass_cap has it) scaled to the gateway's capacity, less what it borrowed from this week in the last."""
+    one's piece is gone, as _pass_cap has it), at most what is left of its total (pass_left), scaled to the gateway's capacity."""
     span = lambda s, e: max(0.0, min(week[1], e) - max(week[0], s)) / DAY / 7   # noqa: E731
     part = p["share_pct"] * span(p["starts_at"], p["effective_end"])
     part += sum(b["share_pct"] * span(b["starts_at"], b["ends_at"]) for b in bonuses if b["ends_at"] > now)
-    return part * scale / 100 - _legacy_debt(conn, cfg, p, week[0], scale, now)
+    return min(part, pass_left(conn, cfg, p, week[0], now)) * scale / 100
 
 
 def week_use(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> dict:

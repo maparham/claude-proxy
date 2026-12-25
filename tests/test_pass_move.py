@@ -71,9 +71,10 @@ def test_move_keeps_used_percent(env):
     use(conn, ids["alice"], t["id"], 0.15 * RATES["m"], WEEK_START - 3600)
     conn.execute("INSERT INTO pass_borrows(ticket_id, week_end, own_pts, rate, updated_at) VALUES(?,?,?,?,?)",
                  (t["id"], WEEK_START, 0.1, RATES["m"], WEEK_START - 60))
+    capacity.write_week_use(conn, t["id"], WEEK_START, RATES["m"], 100.0, WEEK_START - 60)
     debt = capacity._legacy_debt(conn, cfg, t, WEEK_START, 100.0, NOW)
     assert debt == pytest.approx(0.05)
-    limit = 1.25 * 5 / 7 - debt
+    limit = min(1.25 * 5 / 7, 1.25 - 0.15)   # one allowance: min(its piece, what is left of it); no debt off the piece
     use(conn, ids["alice"], t["id"], 0.4 * limit * RATES["m"], NOW - 600)
     att[("m", "5h")] = {"ticket_shares": {t["id"]: 0.3 * 1.25}}
     w0, h0 = limits._ticket_7d(conn, cfg, t, NOW), limits._ticket_5h(conn, cfg, t, NOW)

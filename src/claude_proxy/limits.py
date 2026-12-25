@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 
 from . import db, quota, tickets, trials
-from .capacity import _capacity, _carries, _legacy_debt, _pass_cap, _week_use, _weighted_since, fresh, room
+from .capacity import _capacity, _carries, _legacy_debt, _pass_cap, _week_use, _weighted_since, fresh, pass_left, room, write_week_use
 from .config import Config
 from .forwarder import COUNT_TOKENS_PATH
 from .usage import SUMS, Totals, price_totals
@@ -65,11 +65,11 @@ class LimitState:
     no_live_data: bool = False    # estimated from the user's weighted tokens because account snapshots are stale
     resets_at: float | None = None
     tier: str | None = None       # the ticket's tier label, for messages
-    own: float | None = None      # a pass's weekly limit without borrowing (2026-10-30 spec); `limit` adds what it may borrow
-    own_pts: float | None = None  # that limit as recorded for the debt it runs up
+    own: float | None = None      # a pass's weekly limit without borrowing: min(its piece, what is left of it), in account points
+    capacity: float | None = None # the gateway's capacity of the week its pass limit was measured at (_capacity)
     rate: float | None = None     # the 7-day rate its use was measured at
     pass_end: float | None = None # a pass's end, so a used-up pass that won't refill before it ends can say so
-    spent: bool = False           # a day pass at its limit that borrowed all of its next part: the reset frees nothing
+    spent: bool = False           # a pass at its limit that has used all that is left of its total: no reset frees anything
 
     @property
     def pct(self) -> float | None:
@@ -272,14 +272,23 @@ def _free_room(conn, cfg, t, week, att, rate, capacity, now) -> float | None:
                          margin=cfg.tickets.borrow_margin_pct, exclude=t["id"]))
 
 
-def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
-    """One pass's prorated piece of Anthropic's current weekly window (2026-10-13 spec, §1; per pass since 2026-10-28).
+def _move_add_back(conn, t, piece_start: float, c7: float) -> float:
+    """c7 when the pass's latest move recorded its use before (used_before) and falls inside the current piece: pass_left
+    counts that use through used_before and st.current counts it again as the carry, so the left adds it back. A move
+    before the one-allowance change (used_before NULL) adds nothing, as before."""
+    m = conn.execute("SELECT moved_at, used_before FROM ticket_moves WHERE ticket_id=? ORDER BY moved_at DESC, id DESC LIMIT 1",
+                     (t["id"],)).fetchone()
+    return c7 if m is not None and m[1] is not None and m[0] > piece_start else 0.0
 
-    Cap = its share × days of this week it covers ÷ 7 + active bonus pieces (_pass_cap), scaled to the gateway's
-    capacity (2026-10-18 spec), less what it borrowed from this week in the last (_legacy_debt). Measured from the weighted
-    tokens of the requests it served since max(week_start, its start) at the 7d observed rate. Unknown week (no
-    resets_at ever) → NO_RATE. With `borrow`, a day pass running past the reset may go over its own limit into its
-    next part, as far as the old week's free room goes (2026-10-30 spec, §2)."""
+
+def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
+    """One pass's weekly limit (2026-12-25 one-allowance spec; per pass since 2026-10-28): a pass is one allowance.
+
+    Left = what is left of its total at the week's start (capacity.pass_left), scaled to the gateway's capacity
+    (2026-10-18 spec). Own = min(its piece of this week (_pass_cap, scaled), left): what it left unused in earlier weeks
+    carries over, and it never serves past its total. Measured from the weighted tokens of the requests it served since
+    max(week_start, its start) at the 7d observed rate. Unknown week (no resets_at ever) -> NO_RATE. With `borrow`, a pass
+    of any length past its own limit may draw ahead on what is left, as far as the week's free room goes (2026-10-30 spec, §2)."""
     label = _label(conn, cfg, t)
     week = tickets.week_bounds(conn, cfg, now, account=t["account"])
     if week is None:
@@ -291,53 +300,53 @@ def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
     cap = _pass_cap(conn, t, piece_start, week_end, now)
     att = quota.attribution_cached(conn, cfg.pricing, "7d", now=now, stale_after_s=cfg.quota.stale_after_s, account=t["account"])
     capacity = _capacity(att, now)
-    own = cap * capacity / 100 - _legacy_debt(conn, cfg, t, week_start, capacity, now)
-    st = LimitState("share_7d", "*", f"{cap:g}", "pct", limit=max(0.0, own), estimated=True, tier=label,
-                    resets_at=week_end, reset_in=max(1, math.ceil(week_end - now)), own=max(0.0, own), own_pts=own,
+    # A pass moved here during this piece counts its tokens from the move, plus what it had used before (its carry).
+    c7, _, moved_at = _carry(conn, t, piece_start)
+    left_pts = pass_left(conn, cfg, t, week_start, now) * capacity / 100 + _move_add_back(conn, t, piece_start, c7)
+    own = min(cap * capacity / 100, left_pts)
+    st = LimitState("share_7d", "*", f"{cap:g}", "pct", limit=own, estimated=True, tier=label,
+                    resets_at=week_end, reset_in=max(1, math.ceil(week_end - now)), own=own, capacity=capacity,
                     pass_end=t["effective_end"])
+
+    def done() -> LimitState:
+        _finish(st)
+        # Used up for good: it has used all that is left of its total, so no reset brings anything back.
+        st.spent = st.exceeded and st.current >= left_pts - 1e-9
+        return st
+
     # Measured from the pass's own tokens at the observed rate, fresh snapshots or not: Anthropic reports utilization in
     # whole-percent steps, and a day-ticket piece (~0.71 points) is smaller than one step, so the share attributed since
     # the piece began would read 0 for most of a week and then jump. The cheap staleness check only decides the "no live data" mark.
     newest = conn.execute("SELECT observed_at FROM quota_snapshots WHERE account=? AND bucket='7d' ORDER BY observed_at DESC LIMIT 1",
                           (t["account"],)).fetchone()
     st.no_live_data = newest is None or now - newest[0] > cfg.quota.stale_after_s
-    # A pass moved here during this piece counts its tokens from the move, plus what it had used before (its carry).
-    c7, _, moved_at = _carry(conn, t, piece_start)
     since = max(piece_start, moved_at)
     used = _weighted_since(conn, cfg, t["user_id"], since, now, t["id"])
     if not used and not c7 and not st.no_live_data:
         st.current = 0.0   # live data and nothing used in this piece: no rate needed, so a young account isn't refused
-        return _finish(st)
+        return done()
     rate = quota.observed_rate(conn, cfg.pricing, "7d", now, account=t["account"])
     if rate is None and not st.no_live_data:
         # A young account: utilization has never risen a whole point, so there is no rate yet. Live snapshots still say
         # who moved it, and until the first rise that is nobody, so a lone first user isn't locked out by their own usage.
         st.current = quota.attributed_since(conn, cfg.pricing, "7d", t["user_id"], since, now, t["id"], account=t["account"]) + c7
-        return _finish(st)
+        return done()
     if rate is None:
         st.skipped, st.no_live_data = NO_RATE, False
         return st
     st.current, st.rate = used / rate + c7, rate
-    # Only a day pass borrows: it is one allowance to its holder, however the reset cuts it. A week or month pass keeps
-    # each week's share, so one week's use never eats the next's.
-    if borrow and t["length"] == "day" and t["effective_end"] > week_end and st.current >= st.own and not st.no_live_data:
+    # Past its own limit, it draws ahead on what is left of its total while the week has free room no one reserved.
+    if borrow and not st.no_live_data and st.current >= own and left_pts > own:
         free = _free_room(conn, cfg, t, week, att, rate, capacity, now)
         if free is not None:
-            nxt = _pass_cap(conn, t, week_end, week_end + 7 * DAY, now) * capacity / 100
-            st.limit = min(st.own + nxt, max(st.own, st.current + free))
-    _finish(st)
-    # Used up although it runs past the reset: it has used all of its next part at today's rate (so it can't borrow
-    # more) and recorded taking all of it (_legacy_debt, which the next part's limit subtracts), so nothing comes back then.
-    if st.exceeded and t["length"] == "day" and t["effective_end"] > week_end and not st.no_live_data:
-        nxt = _pass_cap(conn, t, week_end, week_end + 7 * DAY, now) * capacity / 100
-        st.spent = st.current - st.own >= nxt and _legacy_debt(conn, cfg, t, week_end, capacity, now) >= nxt
-    return st
+            st.limit = min(left_pts, max(own, st.current + free))
+    return done()
 
 
 def pass_states(conn, cfg: Config, t: dict, now: float) -> list[LimitState]:
-    """One pass's two share limits, measured on the requests it served alone. A day pass running past the weekly reset
-    borrows from its next part whenever the week has free room (2026-11-05): the room the user's other passes may
-    still draw is held back from it as reserved, so borrowing never takes theirs and need not wait for them."""
+    """One pass's two share limits, measured on the requests it served alone. A pass past its weekly piece draws ahead
+    on what is left of its total whenever the week has free room (2026-11-05, 2026-12-25): the room the user's other
+    passes may still draw is held back from it as reserved, so borrowing never takes theirs and need not wait for them."""
     return [_ticket_5h(conn, cfg, t, now), _ticket_7d(conn, cfg, t, now, borrow=True)]
 
 
@@ -530,7 +539,7 @@ PAUSED = "Passes are paused; ask the admin."   # a ticket-gated user while [tick
 
 def spent(st: LimitState) -> bool:
     """A pass's weekly limit used up with nothing back before the pass ends: it refills only after the pass has
-    ended, or the pass borrowed all of its next part (st.spent)."""
+    ended, or it has used all that is left of its total (st.spent)."""
     return st.exceeded and (st.spent or st.pass_end is not None and st.resets_at is not None and st.pass_end <= st.resets_at)
 
 
@@ -691,14 +700,11 @@ def evaluate(conn: sqlite3.Connection, cfg: Config, user_id: int, model: str | N
                                 st.reset_in or 60)
     if t is not None:
         wk = next((st for st in sts if st.kind == "share_7d"), None)
-        if wk is not None and wk.rate and wk.limit > wk.own:
-            # Borrowing from its next part: what it takes is measured after the reset at today's rate and own limit (§3).
-            # One row per week however Anthropic's reported reset time wavers: the one within the tolerance is that week's.
-            row = conn.execute("SELECT week_end FROM pass_borrows WHERE ticket_id=? AND ABS(week_end - ?)<=? LIMIT 1",
-                               (t["id"], wk.resets_at, quota.RESET_TOLERANCE_S)).fetchone()
-            conn.execute("INSERT INTO pass_borrows(ticket_id, week_end, own_pts, rate, updated_at) VALUES(?,?,?,?,?) "
-                         "ON CONFLICT(ticket_id, week_end) DO UPDATE SET own_pts=excluded.own_pts, rate=excluded.rate, "
-                         "updated_at=excluded.updated_at", (t["id"], row[0] if row else wk.resets_at, wk.own_pts, wk.rate, now))
+        if wk is not None and wk.resets_at is not None and wk.capacity is not None:
+            # Every week a pass serves in records the rate and capacity its use is measured at (2026-12-25 spec), stale
+            # snapshots or not, so pass_left can count that week later however the rate and capacity move.
+            write_week_use(conn, t["id"], wk.resets_at, quota.observed_rate(conn, cfg.pricing, "7d", now, account=t["account"]),
+                           wk.capacity, now)
         if served is not None:
             served["ticket_id"] = t["id"]
             served["account"] = t["account"]   # the request goes to the account holding its pass (routing.account_for)

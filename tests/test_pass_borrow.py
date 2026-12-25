@@ -187,8 +187,8 @@ def test_after_the_reset_the_next_part_is_less_what_was_borrowed(env):
     borrowed(conn, cfg, ids, t)
     after = RESET7 + 600
     at(conn, after - 60, 0, resets=RESET7 + 7 * DAY + 60)   # the new week's reset reported a minute later
-    # The new week starts a minute late, so the part is a minute short, as it is today.
-    assert week(conn, cfg, ids["alice"], now=after).limit == pytest.approx(piece(5, 22 * 3600 - 60) - (0.4 - OWN))
+    # One allowance: what is left of the whole pass, so the minute the new week starts late is not lost.
+    assert week(conn, cfg, ids["alice"], now=after).limit == pytest.approx(OWN + NEXT - 0.4)
 
 
 def test_debt_does_not_follow_capacity_or_rate_changes_after_the_reset(env):
@@ -199,33 +199,6 @@ def test_debt_does_not_follow_capacity_or_rate_changes_after_the_reset(env):
     req(conn, ids["admin"], after - 200, i=500)          # the rate halves: 500 tokens moved a whole point
     at(conn, after - 100, 1, resets=RESET7 + 7 * DAY)
     assert week(conn, cfg, ids["alice"], now=after).limit == pytest.approx(NEXT - (0.4 - OWN))
-
-
-def test_split_bar_parts_still_add_up_after_the_rate_changed(env, monkeypatch):
-    # The past part is drawn with what it took as recorded then, the figure the next part's debt uses, not re-measured
-    # at today's rate: the two must agree for the parts to add up to the whole pass.
-    from claude_proxy import quota
-    conn, cfg, ids, t = env
-    borrowed(conn, cfg, ids, t)
-    after = RESET7 + 600
-    at(conn, after - 60, 0, resets=RESET7 + 7 * DAY)
-    monkeypatch.setattr(quota, "observed_rate", lambda *a, **k: 500.0)   # the rate halved since the borrowing
-    weeks = limits.ticket_weeks(conn, cfg, ids["alice"], after, week(conn, cfg, ids["alice"], now=after))
-    whole = OWN + NEXT
-    assert [w["share"] for w in weeks["weeks"]] == pytest.approx([0.4 / whole, (NEXT - (0.4 - OWN)) / whole])
-    assert sum(w["share"] for w in weeks["weeks"]) == pytest.approx(1)
-
-
-def test_a_past_part_that_borrowed_counts_whole_after_the_rate_rose(env, monkeypatch):
-    # The same tokens are fewer points at today's doubled rate, but the part spent its own piece and what it took.
-    from claude_proxy import quota
-    conn, cfg, ids, t = env
-    borrowed(conn, cfg, ids, t)
-    after = RESET7 + 600
-    at(conn, after - 60, 0, resets=RESET7 + 7 * DAY)
-    monkeypatch.setattr(quota, "observed_rate", lambda *a, **k: 2000.0)
-    weeks = limits.ticket_weeks(conn, cfg, ids["alice"], after, week(conn, cfg, ids["alice"], now=after))
-    assert weeks["ticket_pct"] == pytest.approx(100 * 0.4 / (OWN + NEXT))
 
 
 def test_a_pass_that_never_borrowed_gets_its_whole_next_part(env):
@@ -246,11 +219,11 @@ def test_only_an_allowed_request_records_the_borrowing(env):
     _status_line(user(conn, ids["alice"]), sts, None)
     set_limit(conn, ids["alice"], "requests_daily", 0, "count")
     assert check(conn, cfg, ids["alice"]).kind == "requests_daily"
-    assert conn.execute("SELECT COUNT(*) FROM pass_borrows").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM pass_week_use").fetchone()[0] == 0
 
 
-def test_only_a_day_pass_borrows(db):
-    """A week or month pass keeps each week's share: used up before the reset, it waits, room or no room."""
+def test_a_week_pass_borrows_too(db):
+    """Every pass is one allowance (2026-12-25): a week pass past its 2-hour part draws ahead on its whole total."""
     conn, cfg, ids = seeded(db)
     at(conn, START - 1000, 0)
     req(conn, ids["alice"], START - 900, i=1000)
@@ -258,15 +231,14 @@ def test_only_a_day_pass_borrows(db):
     t = grant(conn, cfg, ids, ids["alice"], length="week")
     use(conn, ids["alice"], t, 200, 1.2)                  # 0.2 points, past its 2-hour part of the week
     st = week(conn, cfg, ids["alice"])
-    assert st.limit == pytest.approx(OWN) and st.exceeded
-    assert check(conn, cfg, ids["alice"]).kind == "share_7d"
+    assert st.limit == pytest.approx(piece(5, 7 * DAY)) and not st.exceeded
+    assert check(conn, cfg, ids["alice"]) is None
     assert conn.execute("SELECT COUNT(*) FROM pass_borrows").fetchone()[0] == 0
 
 
-def test_debt_larger_than_the_second_part_leaves_nothing_and_carries_nowhere(env):
+def test_use_past_the_whole_pass_leaves_nothing_and_left_floors_at_0(env):
     conn, cfg, ids, t = env
-    conn.execute("INSERT INTO pass_borrows(ticket_id, week_end, own_pts, rate, updated_at) VALUES(?,?,?,?,?)",
-                 (t["id"], RESET7, OWN, 1000.0, AT))
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, AT)
     req(conn, ids["alice"], AT, i=int((OWN + NEXT + 1) * 1000), ticket=t["id"])   # a point more than the whole pass, in flight at the reset
     after = RESET7 + 600
     at(conn, after - 60, 0, resets=RESET7 + 7 * DAY)
@@ -349,17 +321,6 @@ def test_borrow_margin_pct_is_a_number_from_0_to_100(tmp_path, value, ok):
     else:
         with pytest.raises(ConfigError, match="borrow_margin_pct"):
             Config.load(str(p))
-
-
-def test_a_reset_time_that_shifts_a_little_keeps_one_borrow_record_and_the_last_write_counts(env):
-    conn, cfg, ids, t = env
-    use(conn, ids["alice"], t, 300, 1.3)
-    assert check(conn, cfg, ids["alice"]) is None
-    req(conn, ids["alice"], AT + 50, i=100, ticket=t["id"])
-    at(conn, AT + 60, 1.4, resets=RESET7 - 30)            # Anthropic reports the reset 30 s earlier now
-    assert check(conn, cfg, ids["alice"], now=AT + 100) is None
-    rows = conn.execute("SELECT week_end FROM pass_borrows").fetchall()
-    assert len(rows) == 1
 
 
 def test_a_pass_that_ended_earlier_this_week_holds_nothing_back(env):
