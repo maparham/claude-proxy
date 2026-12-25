@@ -103,9 +103,11 @@ def clear_left_memo() -> None:
 
 def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
     """The pass points left of the pass's total at `week_start` (2026-12-25 one-allowance spec), at least 0: its total less
-    what it used before, its seeded legacy and what it had used before its latest move. No 7-day grid: each of its
-    week rows measures from the row before it (or its floor), at the rate and capacity recorded for that week, so a
-    reset Anthropic moves by hours neither drops nor double counts anything. The move carry (carry_7d_pts) never adds here."""
+    what it used before, its seeded legacy and what it had used before its latest move. No 7-day grid: every week row
+    of the pass but the current week's measures from the row before it (or its floor), at the rate and capacity
+    recorded for that week, so a reset Anthropic moves by hours, later or earlier, neither drops nor double counts
+    anything. The move carry (carry_7d_pts) never adds here."""
+    # `t` is a dict (tickets.get / TICKET_COLS rows): legacy_* are read with t.get, absent before the migration.
     move = conn.execute("SELECT MAX(id) FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0]
     rows_n, rows_upd = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM pass_week_use WHERE ticket_id=?",
                                     (t["id"],)).fetchone()
@@ -119,8 +121,8 @@ def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
         used = (legacy_pts or 0.0) + (m[1] if m else 0.0)
         prev = floor
         for week_end, rate, cap in conn.execute(
-                "SELECT week_end, rate, capacity FROM pass_week_use WHERE ticket_id=? AND week_end>? AND week_end<=? "
-                "ORDER BY week_end", (t["id"], floor, week_start + quota.RESET_TOLERANCE_S)).fetchall():
+                "SELECT week_end, rate, capacity FROM pass_week_use WHERE ticket_id=? AND week_end>? AND week_end<? "
+                "ORDER BY week_end", (t["id"], floor, week_start + WEEK - quota.RESET_TOLERANCE_S)).fetchall():
             if cap > 0:
                 if rate:
                     pts = _weighted_since(conn, cfg, t["user_id"], prev, week_end, t["id"]) / rate
@@ -129,36 +131,48 @@ def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
                                                  account=t["account"])
                 used += pts * 100 / cap
             prev = week_end
-        if len(_left_memo) >= LEFT_MEMO_MAX:
-            _left_memo.clear()
-        _left_memo[key] = used
+        if prev <= now - quota.RESET_TOLERANCE_S:   # the last span is closed; an open one can still grow
+            if len(_left_memo) >= LEFT_MEMO_MAX:
+                _left_memo.clear()
+            _left_memo[key] = used
     return max(0.0, pass_total(conn, t) - used)
+
+
+ONE_ALLOWANCE_KEY = "one_allowance_since"
 
 
 def seed_legacy(conn, cfg, now: float) -> int:
     """At start: count the weeks over before this change as the old rule did (2026-12-25 one-allowance spec), so what a
-    pass left unused in them stays gone. Every running or queued pass started before its account's current week gets
-    legacy_since = that week's start and legacy_pts = its pieces before it, plus what it borrowed from the current
-    week in the last (pass_borrows, in pass points). Idempotent; fresh databases and later passes seed nothing.
-    Returns the passes seeded."""
+    pass left unused in them stays gone. One-shot: the first run records the deploy time (settings one_allowance_since)
+    and only passes started before it are ever seeded, so a pass sold after deploy keeps all its weeks whenever the
+    gateway restarts. Each such pass, running or queued and started before its account's week at deploy, gets
+    legacy_since = that week's start (projected back in 7-day steps on a later start) and legacy_pts = its pieces before it, plus what it borrowed from the current
+    week in the last (pass_borrows, in pass points). A pass skipped because its account's week is unknown is retried on
+    later starts. Idempotent; fresh databases seed nothing. Returns the passes seeded."""
+    conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (ONE_ALLOWANCE_KEY, str(int(now))))
+    since_deploy = int(conn.execute("SELECT value FROM settings WHERE key=?", (ONE_ALLOWANCE_KEY,)).fetchone()[0])
     rows = [dict(r) for r in conn.execute(
         f"SELECT {tickets.TICKET_COLS} FROM tickets t WHERE t.cancelled_at IS NULL AND t.legacy_since IS NULL "
-        f"AND {db.TICKET_EFFECTIVE_END} > ?", (now,))]
+        f"AND t.starts_at < ? AND {db.TICKET_EFFECTIVE_END} > ?", (since_deploy, now))]
     weeks: dict[str, tuple[float, float] | None] = {}
     n = 0
     for t in rows:
         if t["account"] not in weeks:
             weeks[t["account"]] = tickets.week_bounds(conn, cfg, now, account=t["account"])
         week = weeks[t["account"]]
-        if week is None or t["starts_at"] >= week[0]:
+        if week is None:
             continue
         since = week[0]
+        while since > since_deploy:   # the week the change went live in, projected back from a later start
+            since -= WEEK
+        if t["starts_at"] >= since:
+            continue
         pts, ws = 0.0, since - WEEK
         while ws + WEEK > t["starts_at"]:
             pts += _pass_cap(conn, t, ws, ws + WEEK, now)
             ws -= WEEK
         scale = _capacity(_att(conn, cfg, now, t["account"]), now)
-        if scale > 0:
+        if scale > 0:   # at today's capacity: pass_borrows recorded no capacity
             pts += _legacy_debt(conn, cfg, t, since, 100.0, now) * 100 / scale
         conn.execute("UPDATE tickets SET legacy_since=?, legacy_pts=? WHERE id=? AND legacy_since IS NULL", (since, pts, t["id"]))
         n += 1

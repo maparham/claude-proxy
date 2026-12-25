@@ -107,3 +107,33 @@ def test_seed_legacy_skips_fresh_databases_and_new_passes(env):
     t = grant(conn, cfg, ids, "week", WEEK_START + DAY)
     assert capacity.seed_legacy(conn, cfg, NOW) == 0
     assert tickets.get(conn, t["id"])["legacy_since"] is None
+
+
+def test_reset_shifted_earlier_by_hours_refills_nothing(env):
+    conn, cfg, ids = env
+    t = grant(conn, cfg, ids, "week", RESET7 - 2 * DAY)
+    req(conn, ids["alice"], RESET7 - DAY, i=400, ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, RESET7 - 6 * 3600)
+    shifted = RESET7 - 5 * 3600
+    snap(conn, shifted + 3600, 0, "7d", shifted + 7 * DAY)          # Anthropic now reports the week as starting 5 h earlier
+    now = shifted + 3700
+    week = tickets.week_bounds(conn, cfg, now, account=t["account"])
+    assert week[0] == shifted
+    assert capacity.pass_left(conn, cfg, t, week[0], now) == pytest.approx(capacity.pass_total(conn, t) - 0.4)
+
+
+def test_seed_is_one_shot_so_a_pass_sold_after_deploy_keeps_its_weeks(env):
+    conn, cfg, ids = env
+    t = grant(conn, cfg, ids, "month", WEEK_START + DAY)
+    assert capacity.seed_legacy(conn, cfg, NOW) == 0                  # deploy: nothing older than this week
+    req(conn, ids["alice"], NOW + DAY, i=400, ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, RESET7 - 60)
+    req(conn, ids["alice"], RESET7 + DAY, i=200, ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7 + 7 * DAY, 1000.0, 100.0, RESET7 + 7 * DAY - 60)
+    later = RESET7 + 7 * DAY + 3600                                   # a restart more than a week later
+    snap(conn, later - 100, 0, "7d", RESET7 + 14 * DAY)
+    assert tickets.week_bounds(conn, cfg, later, account=t["account"])[0] == RESET7 + 7 * DAY
+    assert capacity.seed_legacy(conn, cfg, later) == 0
+    t = tickets.get(conn, t["id"])
+    assert t["legacy_since"] is None
+    assert capacity.pass_left(conn, cfg, t, RESET7 + 7 * DAY, later) == pytest.approx(capacity.pass_total(conn, t) - 0.6)
