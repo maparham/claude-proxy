@@ -105,8 +105,7 @@ def terms_html(conn, cfg: Config, lang: str, length: str, starts_at: float, now:
 
 
 def mail_html(conn, cfg: Config, lang: str, length: str, starts_at: float | None, body: str, account: str | None = None) -> str:
-    """A buyer email's HTML copy: the plain `body`, its terms block (for that ticket) swapped for the drawn one, right
-    to left for Persian."""
+    """A buyer email's HTML copy: the plain `body`, its terms block (for that ticket) escaped, right to left for Persian."""
     lang = "fa" if lang == "fa" else "en"
     d = "rtl" if lang == "fa" else "ltr"
     terms = terms_text(conn, cfg, lang, length, starts_at, account=account)
@@ -176,10 +175,9 @@ def week_split(conn, cfg: Config, share_pct: float, starts_at: int, ends_at: int
 
 
 def order_split(conn, cfg: Config, starts_at: float, now: float | None = None, *, account: str) -> dict | None:
-    """What a buyer is told before ordering: per length, the fraction of the ticket each Anthropic week holds if it
-    starts at `starts_at`, and `resets`: the weekly resets between its parts, after `starts_at` and within the longest
-    length, so the terms can show when a part ends (asked for 2026-11-03). Informational, like week_split: boundaries
-    project forward in 7-day steps. None without a known weekly reset."""
+    """What a buyer is told before ordering: per length, [1.0] (a pass is one allowance whatever Anthropic's weeks it
+    crosses, 2026-12-25) once the week is known, else []; and `resets`: the account's weekly resets after `starts_at`
+    and within the longest length, projected forward in 7-day steps. None without a known weekly reset."""
     now = _now(now)
     if (wb := week_bounds(conn, cfg, now, account=account)) is None:
         return None

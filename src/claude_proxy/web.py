@@ -2789,10 +2789,11 @@ def _days_hours_minutes(s: int) -> str:
 
 def _ticket_weeks_text(weeks: dict, est: str) -> str:
     """`30% used (expires in 3d:5h:12m)`: a pass is one allowance, so the whole pass's use whatever Anthropic weeks it
-    crosses (2026-12-25). When the week's meter is full, `used up for now (100%) · 30% used (...)`: gclaude warns on the
+    crosses (2026-12-25). When the week's meter is full (and the pass is not used up for good), `used up for now (100%) · 30% used (...)`: gclaude warns on the
     highest percentage on the line, and a pass that cannot serve until the weekly reset is at a limit."""
     ticket = f"{min(weeks['ticket_pct'], 100):.0f}%{est} used (expires in {_days_hours_minutes(weeks['ends_in'])})"
-    return f"used up for now (100%) · {ticket}" if any(w["pct"] >= 100 for w in weeks["weeks"]) else ticket
+    stopped = any(w["pct"] >= 100 for w in weeks["weeks"]) and not weeks.get("spent")   # used up for good reads as the plain figure
+    return f"used up for now (100%) · {ticket}" if stopped else ticket
 
 
 def _ticket_name(conn, cfg, t: dict | None) -> str | None:

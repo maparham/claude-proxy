@@ -480,7 +480,7 @@ function limitValueTip(l) {
   if (!l.reset_in) return "";
   return t("lim.tip_resets");
 }
-// `oneWeek`: the user's ticket ends before the weekly reset (or is a day pass), so its weekly limit reads as the ticket's.
+// `oneWeek`: the user holds a pass (a pass is one allowance, 2026-12-25), so its weekly limit reads as the pass's.
 // `own` (the user's own card): each reading centred over its meter, a figure written on the meter (meterFigure).
 function limitsBlock(ls, oneWeek, own) {
   if (!ls.length) return `<span class="muted">${t("lim.none")}</span>`;
@@ -992,8 +992,8 @@ function userLimitsCard(me, tk, order, trial = "") {
   if (me.paused) return `<div class="card"><h3>${t("ov.your_limits")}</h3><div class="ticket">${t("ov.paused")}</div>${othersGrid(trial)}</div>`;
   const c = tk && tk.current;
   // A pass is one allowance whatever Anthropic's weekly reset it crosses (2026-12-25): nothing weekly about it for its
-  // holder (the account's week is not theirs), so its limit reads as the pass's own use and it ends on a date.
-  const noWeek = true;
+  // holder (the account's week is not theirs; a user without a pass keeps the weekly wording), so its limit reads as the pass's own use and it ends on a date.
+  const noWeek = !!c;
   // A day pass's end reads as time from now: its date is hours away.
   const short = !!c && c.effective_end - c.starts_at <= 2 * 86400;
   const fromNow = (ts) => fmtDur(Math.max(0, ts - Date.now() / 1000 - (S.tkSkew || 0)));

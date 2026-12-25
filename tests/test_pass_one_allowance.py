@@ -375,3 +375,23 @@ def test_terms_have_no_parts_for_any_length(env, length):
         assert w["split_one"].format(date=date) in text and w["tz"] in text
         assert "parts" not in text and "قسمت" not in text
         assert w["open"] in tickets.terms_text(conn, cfg, lang, length, None, account="default")   # not dated yet
+
+
+def test_used_up_for_good_is_not_said_used_up_for_now():
+    from claude_proxy.web import _ticket_weeks_text
+    weeks = {"weeks": [{"pct": 100, "state": "current", "share": 1.0}], "ticket_pct": 100, "ends_in": 3600, "length": "week", "spent": True}
+    assert _ticket_weeks_text(weeks, "") == "100% used (expires in 1h:0m)"
+
+
+def test_pass_weeks_counts_a_move_s_use_before_once(bw):
+    from claude_proxy import limits
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week", start=pb.START - 5 * DAY)
+    total = capacity.pass_total(conn, t)
+    before = total - 1.0
+    conn.execute("INSERT INTO ticket_moves(ticket_id, moved_at, from_account, to_account, from_share_pct, carry_7d_pts, "
+                 "used_before) VALUES(?,?,?,?,?,?,?)", (t["id"], pb.AT - 500, "default", "default", 5, 0.3, before))
+    pb.use(conn, ids["alice"], t, 100, 1.1)               # 0.1 since the move, on top of the 0.3 carried
+    st = pb.week(conn, cfg, ids["alice"])
+    w = limits.pass_weeks(conn, cfg, t, pb.AT, st)
+    assert w["ticket_pct"] == pytest.approx(100 * (before + 0.1 * 100 / st.capacity) / total)

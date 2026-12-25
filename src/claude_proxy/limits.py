@@ -424,9 +424,9 @@ def pass_weeks(conn, cfg: Config, t: dict, now: float, current: LimitState | Non
     c7, _, _ = _carry(conn, t, max(week[0], t["starts_at"]))
     u -= move_add_back(conn, t, max(week[0], t["starts_at"]), c7) * 100 / current.capacity
     pct = 100.0 * current.current / current.limit if current.limit else 100.0
-    ticket_pct = min(100.0, 100.0 * (total - left + u) / total) if total else 100.0
+    ticket_pct = min(100.0, max(0.0, 100.0 * (total - left + u) / total)) if total else 100.0
     return {"weeks": [{"pct": pct, "state": "current", "share": 1.0}], "ticket_pct": ticket_pct,
-            "ends_in": max(0, int(t["effective_end"] - now)), "length": t["length"]}
+            "ends_in": max(0, int(t["effective_end"] - now)), "length": t["length"], "spent": spent(current)}
 
 
 def ticket_states(conn, cfg: Config, user_id: int, now: float, run: list[dict] | None = None) -> list[LimitState]:
