@@ -71,7 +71,7 @@ def test_move_keeps_used_percent(env):
     use(conn, ids["alice"], t["id"], 0.15 * RATES["m"], WEEK_START - 3600)
     conn.execute("INSERT INTO pass_borrows(ticket_id, week_end, own_pts, rate, updated_at) VALUES(?,?,?,?,?)",
                  (t["id"], WEEK_START, 0.1, RATES["m"], WEEK_START - 60))
-    debt = capacity._debt(conn, cfg, t, WEEK_START, 100.0, NOW)
+    debt = capacity._legacy_debt(conn, cfg, t, WEEK_START, 100.0, NOW)
     assert debt == pytest.approx(0.05)
     limit = 1.25 * 5 / 7 - debt
     use(conn, ids["alice"], t["id"], 0.4 * limit * RATES["m"], NOW - 600)
@@ -88,7 +88,7 @@ def test_move_keeps_used_percent(env):
     w1, h1 = limits._ticket_7d(conn, cfg, t2, NOW + 10), limits._ticket_5h(conn, cfg, t2, NOW + 10)
     assert ratio(w1) == pytest.approx(ratio(w0), abs=1e-3)
     assert ratio(h1) == pytest.approx(ratio(h0), abs=1e-3)
-    assert capacity._debt(conn, cfg, t2, WEEK_START, 100.0, NOW + 10) == pytest.approx(debt * 20)
+    assert capacity._legacy_debt(conn, cfg, t2, WEEK_START, 100.0, NOW + 10) == pytest.approx(debt * 20)
     assert routing.account_for(conn, cfg, {"id": ids["alice"], "role": "user"}, NOW + 10) == "p"
     mv = conn.execute("SELECT from_account, to_account, from_share_pct, moved_by FROM ticket_moves WHERE ticket_id=?",
                       (t["id"],)).fetchall()

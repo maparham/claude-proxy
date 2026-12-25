@@ -503,6 +503,17 @@ SCHEMA = [
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (ticket_id, week_end)
     )""",
+    # A pass's use of one Anthropic week (2026-12-25 one-allowance spec): the rate and capacity it is measured at, so a
+    # week that is over keeps its use whatever the rate and capacity do later. Its span runs from the pass's previous
+    # row (or its floor: start, legacy seed, latest move) to week_end.
+    """CREATE TABLE IF NOT EXISTS pass_week_use (
+        ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+        week_end INTEGER NOT NULL,          -- the week's reset time as recorded then
+        rate REAL,                          -- the observed 7-day rate, weighted tokens per point; NULL: none observed
+        capacity REAL NOT NULL,             -- the gateway's points of the week (capacity._capacity) then
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (ticket_id, week_end)
+    )""",
     # Telegram bot (design 2026-11-05, section 3). A private chat's id is the Telegram user's id.
     """CREATE TABLE IF NOT EXISTS telegram_chats (
         chat_id INTEGER PRIMARY KEY,
@@ -750,6 +761,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE requests ADD COLUMN ip TEXT")
     if "source" not in _columns(conn, "referral_units"):   # 'trial': a free trial's follow-up discount; NULL: earned by referring
         conn.execute("ALTER TABLE referral_units ADD COLUMN source TEXT")
+    if "used_before" not in _columns(conn, "ticket_moves"):   # pass points used before the move (2026-12-25); NULL before
+        conn.execute("ALTER TABLE ticket_moves ADD COLUMN used_before REAL")
+    for col, typ in (("legacy_pts", "REAL"), ("legacy_since", "INTEGER")):   # capacity.seed_legacy (2026-12-25); NULL unless seeded
+        if col not in _columns(conn, "tickets"):
+            conn.execute(f"ALTER TABLE tickets ADD COLUMN {col} {typ}")
     if "pct" not in _columns(conn, "ticket_discounts"):   # a percentage off the regular price (2026-11-17); NULL: usd is the price
         conn.execute("ALTER TABLE ticket_discounts ADD COLUMN pct REAL")
     for col in ("cancelled_at", "cancelled_by"):   # an admin's cancel of a trial claim waiting to start (2026-11-17)

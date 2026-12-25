@@ -6,11 +6,12 @@ import logging
 import secrets
 import sqlite3
 import threading
+import time
 from collections.abc import Mapping
 
 import httpx
 
-from . import tickets
+from . import capacity, tickets
 from .config import Config
 from .credentials import OAuthBackend, list_accounts
 from .dbpool import DbPool
@@ -46,6 +47,10 @@ class Gateway:
         if cfg.tickets.enabled:
             tickets.seed_prices(conn, cfg)
             tickets.seed_sizes(conn, cfg)
+            # Weeks over before one-allowance count as their pieces (2026-12-25 spec); idempotent, 0 on a fresh database.
+            n = capacity.seed_legacy(conn, cfg, time.time())
+            if n:
+                logger.info("one-allowance: seeded the past weeks of %d passes", n)
         else:
             # A ticket-gated user lost their sign-up credit with their first ticket and may have no other limit, so with
             # tickets off limits.evaluate refuses every request of theirs ("Tickets are paused; ask the admin.") until

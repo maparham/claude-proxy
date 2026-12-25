@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 
 from . import db, quota, tickets, trials
-from .capacity import _capacity, _carries, _debt, _pass_cap, _week_use, _weighted_since, fresh, room
+from .capacity import _capacity, _carries, _legacy_debt, _pass_cap, _week_use, _weighted_since, fresh, room
 from .config import Config
 from .forwarder import COUNT_TOKENS_PATH
 from .usage import SUMS, Totals, price_totals
@@ -276,7 +276,7 @@ def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
     """One pass's prorated piece of Anthropic's current weekly window (2026-10-13 spec, §1; per pass since 2026-10-28).
 
     Cap = its share × days of this week it covers ÷ 7 + active bonus pieces (_pass_cap), scaled to the gateway's
-    capacity (2026-10-18 spec), less what it borrowed from this week in the last (_debt). Measured from the weighted
+    capacity (2026-10-18 spec), less what it borrowed from this week in the last (_legacy_debt). Measured from the weighted
     tokens of the requests it served since max(week_start, its start) at the 7d observed rate. Unknown week (no
     resets_at ever) → NO_RATE. With `borrow`, a day pass running past the reset may go over its own limit into its
     next part, as far as the old week's free room goes (2026-10-30 spec, §2)."""
@@ -291,7 +291,7 @@ def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
     cap = _pass_cap(conn, t, piece_start, week_end, now)
     att = quota.attribution_cached(conn, cfg.pricing, "7d", now=now, stale_after_s=cfg.quota.stale_after_s, account=t["account"])
     capacity = _capacity(att, now)
-    own = cap * capacity / 100 - _debt(conn, cfg, t, week_start, capacity, now)
+    own = cap * capacity / 100 - _legacy_debt(conn, cfg, t, week_start, capacity, now)
     st = LimitState("share_7d", "*", f"{cap:g}", "pct", limit=max(0.0, own), estimated=True, tier=label,
                     resets_at=week_end, reset_in=max(1, math.ceil(week_end - now)), own=max(0.0, own), own_pts=own,
                     pass_end=t["effective_end"])
@@ -327,10 +327,10 @@ def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
             st.limit = min(st.own + nxt, max(st.own, st.current + free))
     _finish(st)
     # Used up although it runs past the reset: it has used all of its next part at today's rate (so it can't borrow
-    # more) and recorded taking all of it (_debt, which the next part's limit subtracts), so nothing comes back then.
+    # more) and recorded taking all of it (_legacy_debt, which the next part's limit subtracts), so nothing comes back then.
     if st.exceeded and t["length"] == "day" and t["effective_end"] > week_end and not st.no_live_data:
         nxt = _pass_cap(conn, t, week_end, week_end + 7 * DAY, now) * capacity / 100
-        st.spent = st.current - st.own >= nxt and _debt(conn, cfg, t, week_end, capacity, now) >= nxt
+        st.spent = st.current - st.own >= nxt and _legacy_debt(conn, cfg, t, week_end, capacity, now) >= nxt
     return st
 
 
@@ -432,12 +432,12 @@ def pass_weeks(conn, cfg: Config, t: dict, now: float, current: LimitState | Non
         else:
             return None
         # What it borrowed from this week in the last (2026-10-30 spec, §3); a future week, what the current one has taken.
-        debt = _debt(conn, cfg, t, start, capacity, now) if state != "future" else weeks[-1]["took"] if weeks else 0.0
+        debt = _legacy_debt(conn, cfg, t, start, capacity, now) if state != "future" else weeks[-1]["took"] if weeks else 0.0
         own = max(0.0, limit - debt)
         if t["length"] != "day" or end >= t_end:   # only a day pass borrows
             took = 0.0
         elif state == "past":   # as recorded then (the next part's debt), so the parts agree whatever the rate did since
-            took = _debt(conn, cfg, t, end, capacity, now)
+            took = _legacy_debt(conn, cfg, t, end, capacity, now)
         else:
             took = max(0.0, used - own)
         meter = current.limit if state == "current" and current is not None and current.limit else own + took

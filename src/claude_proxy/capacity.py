@@ -3,7 +3,7 @@
 A pass takes share × days ÷ 7 points of each week it covers (its piece). The gateway sells only what Anthropic reports
 as unused this week and no running or queued pass has reserved, less a margin (the room); later weeks, which have no
 usage yet, are capped by their promised pieces. The 5-hour bucket keeps a per-moment ceiling (tickets.check_capacity).
-The helpers used by per-pass enforcement (_capacity, _pass_cap, _debt, _week_use, _weighted_since) live here so that
+The helpers used by per-pass enforcement (_capacity, _pass_cap, _legacy_debt, _week_use, _weighted_since) live here so that
 limits and the selling rule measure a pass the same way; limits imports them back.
 """
 from __future__ import annotations
@@ -57,7 +57,7 @@ def _pass_cap(conn, t, start, end, now) -> float:
     return cap
 
 
-def _debt(conn, cfg, t, week_start, capacity, now) -> float:
+def _legacy_debt(conn, cfg, t, week_start, capacity, now) -> float:
     """What the pass borrowed from the week starting at `week_start` in the week before (2026-10-30 spec, §3), in
     points: measured as it was recorded then (pass_borrows), so the reset's new capacity and rate don't move it. A
     day pass is the only one that borrows, and it has no third part, so nothing ever carries further."""
@@ -69,6 +69,100 @@ def _debt(conn, cfg, t, week_start, capacity, now) -> float:
         return 0.0
     used = _weighted_since(conn, cfg, t["user_id"], max(week_start - 7 * DAY, t["starts_at"]), row["week_end"], t["id"]) / row["rate"]
     return max(0.0, used - row["own_pts"])
+
+
+def pass_total(conn, t) -> float:
+    """A pass's whole allowance in pass points (2026-12-25 one-allowance spec): its share × the days it runs ÷ 7, plus
+    every non-cancelled share bonus's share × its days ÷ 7. Unscaled, so capacity changes never move it."""
+    total = t["share_pct"] * max(0.0, t["effective_end"] - t["starts_at"]) / DAY / 7
+    for share, s, e in conn.execute("SELECT share_pct, starts_at, ends_at FROM ticket_bonuses WHERE ticket_id=? AND "
+                                    "cancelled_at IS NULL AND share_pct>0", (t["id"],)):
+        total += share * max(0.0, e - s) / DAY / 7
+    return total
+
+
+def write_week_use(conn, t_id: int, week_end: float, rate: float | None, capacity_: float, now: float) -> None:
+    """Record the rate and capacity a pass's week is measured at. One row per week however Anthropic's reported reset
+    time wavers: the row within quota.RESET_TOLERANCE_S of `week_end` is that week's, as pass_borrows was written."""
+    row = conn.execute("SELECT week_end FROM pass_week_use WHERE ticket_id=? AND ABS(week_end - ?)<=? "
+                       "ORDER BY ABS(week_end - ?) LIMIT 1", (t_id, week_end, quota.RESET_TOLERANCE_S, week_end)).fetchone()
+    conn.execute("INSERT INTO pass_week_use(ticket_id, week_end, rate, capacity, updated_at) VALUES(?,?,?,?,?) "
+                 "ON CONFLICT(ticket_id, week_end) DO UPDATE SET rate=excluded.rate, capacity=excluded.capacity, "
+                 "updated_at=excluded.updated_at", (t_id, row[0] if row else week_end, rate, capacity_, now))
+
+
+# pass_left's use of the weeks before `week_start`, per pass. A week that is over never changes, so this is keyed on what
+# can change it: the pass's rows (count, newest write), its latest move and its seed. Cleared by clear_left_memo().
+_left_memo: dict[tuple, float] = {}
+LEFT_MEMO_MAX = 10000
+
+
+def clear_left_memo() -> None:
+    _left_memo.clear()
+
+
+def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
+    """The pass points left of the pass's total at `week_start` (2026-12-25 one-allowance spec), at least 0: its total less
+    what it used before, its seeded legacy and what it had used before its latest move. No 7-day grid: each of its
+    week rows measures from the row before it (or its floor), at the rate and capacity recorded for that week, so a
+    reset Anthropic moves by hours neither drops nor double counts anything. The move carry (carry_7d_pts) never adds here."""
+    move = conn.execute("SELECT MAX(id) FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0]
+    rows_n, rows_upd = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM pass_week_use WHERE ticket_id=?",
+                                    (t["id"],)).fetchone()
+    legacy_pts, legacy_since = t.get("legacy_pts"), t.get("legacy_since")
+    key = (id(conn), t["id"], week_start, rows_n, rows_upd, move, legacy_pts, legacy_since, t["starts_at"], t["user_id"])
+    used = _left_memo.get(key)
+    if used is None:
+        m = conn.execute("SELECT moved_at, used_before FROM ticket_moves WHERE ticket_id=? AND used_before IS NOT NULL "
+                         "ORDER BY moved_at DESC, id DESC LIMIT 1", (t["id"],)).fetchone()
+        floor = max(t["starts_at"], legacy_since or 0, m[0] if m else 0)
+        used = (legacy_pts or 0.0) + (m[1] if m else 0.0)
+        prev = floor
+        for week_end, rate, cap in conn.execute(
+                "SELECT week_end, rate, capacity FROM pass_week_use WHERE ticket_id=? AND week_end>? AND week_end<=? "
+                "ORDER BY week_end", (t["id"], floor, week_start + quota.RESET_TOLERANCE_S)).fetchall():
+            if cap > 0:
+                if rate:
+                    pts = _weighted_since(conn, cfg, t["user_id"], prev, week_end, t["id"]) / rate
+                else:
+                    pts = quota.attributed_since(conn, cfg.pricing, "7d", t["user_id"], prev, week_end, t["id"],
+                                                 account=t["account"])
+                used += pts * 100 / cap
+            prev = week_end
+        if len(_left_memo) >= LEFT_MEMO_MAX:
+            _left_memo.clear()
+        _left_memo[key] = used
+    return max(0.0, pass_total(conn, t) - used)
+
+
+def seed_legacy(conn, cfg, now: float) -> int:
+    """At start: count the weeks over before this change as the old rule did (2026-12-25 one-allowance spec), so what a
+    pass left unused in them stays gone. Every running or queued pass started before its account's current week gets
+    legacy_since = that week's start and legacy_pts = its pieces before it, plus what it borrowed from the current
+    week in the last (pass_borrows, in pass points). Idempotent; fresh databases and later passes seed nothing.
+    Returns the passes seeded."""
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT {tickets.TICKET_COLS} FROM tickets t WHERE t.cancelled_at IS NULL AND t.legacy_since IS NULL "
+        f"AND {db.TICKET_EFFECTIVE_END} > ?", (now,))]
+    weeks: dict[str, tuple[float, float] | None] = {}
+    n = 0
+    for t in rows:
+        if t["account"] not in weeks:
+            weeks[t["account"]] = tickets.week_bounds(conn, cfg, now, account=t["account"])
+        week = weeks[t["account"]]
+        if week is None or t["starts_at"] >= week[0]:
+            continue
+        since = week[0]
+        pts, ws = 0.0, since - WEEK
+        while ws + WEEK > t["starts_at"]:
+            pts += _pass_cap(conn, t, ws, ws + WEEK, now)
+            ws -= WEEK
+        scale = _capacity(_att(conn, cfg, now, t["account"]), now)
+        if scale > 0:
+            pts += _legacy_debt(conn, cfg, t, since, 100.0, now) * 100 / scale
+        conn.execute("UPDATE tickets SET legacy_since=?, legacy_pts=? WHERE id=? AND legacy_since IS NULL", (since, pts, t["id"]))
+        n += 1
+    return n
 
 
 def _week_use(conn, cfg, ticket_ids, since, now, rate: float | None = None) -> dict[int, float]:
@@ -228,7 +322,7 @@ def _own(conn, cfg, p, bonuses, week, scale, now) -> float:
     span = lambda s, e: max(0.0, min(week[1], e) - max(week[0], s)) / DAY / 7   # noqa: E731
     part = p["share_pct"] * span(p["starts_at"], p["effective_end"])
     part += sum(b["share_pct"] * span(b["starts_at"], b["ends_at"]) for b in bonuses if b["ends_at"] > now)
-    return part * scale / 100 - _debt(conn, cfg, p, week[0], scale, now)
+    return part * scale / 100 - _legacy_debt(conn, cfg, p, week[0], scale, now)
 
 
 def week_use(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> dict:

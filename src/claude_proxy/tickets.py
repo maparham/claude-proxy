@@ -1303,7 +1303,7 @@ def move(conn: sqlite3.Connection, cfg: Config, actor: int | None, ticket_id: in
             carry_7d = (limits._ticket_7d(conn, cfg, t, now).current or 0.0) * f7o / f7n
             carry_5h = (limits._ticket_5h(conn, cfg, t, now).current or 0.0) * f5o / f5n
         # Its borrows in the target's points: own_pts converted, and the rate (tokens per point) the other way, so the
-        # debt _debt measures from them converts by the same ratio.
+        # debt _legacy_debt measures from them converts by the same ratio.
         conn.execute("UPDATE pass_borrows SET own_pts=own_pts*?, rate=rate*? WHERE ticket_id=?", (f7o / f7n, f7n / f7o, ticket_id))
         for b in bonuses:
             conn.execute("UPDATE ticket_bonuses SET share_pct=?, share_5h_pct=? WHERE id=?",
