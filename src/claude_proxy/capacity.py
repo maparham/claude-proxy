@@ -109,8 +109,10 @@ def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
     anything. The move carry (carry_7d_pts) never adds here."""
     # `t` is a dict (tickets.get / TICKET_COLS rows): legacy_* are read with t.get, absent before the migration.
     move = conn.execute("SELECT MAX(id) FROM ticket_moves WHERE ticket_id=?", (t["id"],)).fetchone()[0]
-    rows_n, rows_upd = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM pass_week_use WHERE ticket_id=?",
-                                    (t["id"],)).fetchone()
+    # Keyed on the rows it counts only: the current week's row, rewritten on every request served, never busts it.
+    bound = week_start + WEEK - quota.RESET_TOLERANCE_S
+    rows_n, rows_upd = conn.execute("SELECT COUNT(*), MAX(updated_at) FROM pass_week_use WHERE ticket_id=? AND week_end<?",
+                                    (t["id"], bound)).fetchone()
     legacy_pts, legacy_since = t.get("legacy_pts"), t.get("legacy_since")
     key = (id(conn), t["id"], week_start, rows_n, rows_upd, move, legacy_pts, legacy_since, t["starts_at"], t["user_id"])
     used = _left_memo.get(key)
@@ -122,7 +124,7 @@ def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
         prev = floor
         for week_end, rate, cap in conn.execute(
                 "SELECT week_end, rate, capacity FROM pass_week_use WHERE ticket_id=? AND week_end>? AND week_end<? "
-                "ORDER BY week_end", (t["id"], floor, week_start + WEEK - quota.RESET_TOLERANCE_S)).fetchall():
+                "ORDER BY week_end", (t["id"], floor, bound)).fetchall():
             if cap > 0:
                 if rate:
                     pts = _weighted_since(conn, cfg, t["user_id"], prev, week_end, t["id"]) / rate
@@ -136,6 +138,15 @@ def pass_left(conn, cfg, t, week_start: float, now: float) -> float:
                 _left_memo.clear()
             _left_memo[key] = used
     return max(0.0, pass_total(conn, t) - used)
+
+
+def move_add_back(conn, t, piece_start: float, c7: float) -> float:
+    """c7 (account points) when the pass's latest move recorded its use before (used_before) and falls inside the
+    current piece: pass_left counts that use through used_before, and the use this week counts it again as the carry,
+    so the left adds it back. A move before the one-allowance change (used_before NULL) adds nothing, as before."""
+    m = conn.execute("SELECT moved_at, used_before FROM ticket_moves WHERE ticket_id=? ORDER BY moved_at DESC, id DESC LIMIT 1",
+                     (t["id"],)).fetchone()
+    return c7 if m is not None and m[1] is not None and m[0] > piece_start else 0.0
 
 
 ONE_ALLOWANCE_KEY = "one_allowance_since"
@@ -300,8 +311,8 @@ def _ids(exclude) -> tuple[int, ...]:
 def reserved(conn: sqlite3.Connection, cfg: Config, account: str, week: tuple[float, float], att: dict,
          rate: float | None, scale: float, now: float, exclude=()) -> float:
     """What running and queued passes may still draw from the current week (spec §1): per pass, its piece over
-    the week (every overlapping share bonus counted) scaled to the gateway's capacity, less its debt and its use this
-    week. Use is weighted tokens at the observed rate, or the pass's attributed points without a rate. Ended passes,
+    the week (every overlapping share bonus counted) scaled to the gateway's capacity, at most what is left of its
+    total (_own), less its use this week. Use is weighted tokens at the observed rate, or the pass's attributed points without a rate. Ended passes,
     used up or not, reserve nothing."""
     week_start, week_end = week
     ex = _ids(exclude)
@@ -332,11 +343,15 @@ def _bonuses(conn, ids) -> dict[int, list]:
 
 def _own(conn, cfg, p, bonuses, week, scale, now) -> float:
     """A pass's points of the current week: its piece over the week (share bonuses not yet over counted: an ended
-    one's piece is gone, as _pass_cap has it), at most what is left of its total (pass_left), scaled to the gateway's capacity."""
+    one's piece is gone, as _pass_cap has it) scaled to the gateway's capacity, at most what is left of its total
+    (pass_left, scaled, plus a move's carry as limits._ticket_7d adds it back), so reserved() holds own - use exactly."""
     span = lambda s, e: max(0.0, min(week[1], e) - max(week[0], s)) / DAY / 7   # noqa: E731
     part = p["share_pct"] * span(p["starts_at"], p["effective_end"])
     part += sum(b["share_pct"] * span(b["starts_at"], b["ends_at"]) for b in bonuses if b["ends_at"] > now)
-    return min(part, pass_left(conn, cfg, p, week[0], now)) * scale / 100
+    piece_start = max(week[0], p["starts_at"])
+    c7 = _carries(conn, [p["id"]], piece_start).get(p["id"], (0.0, 0.0, 0.0))[0]
+    left = pass_left(conn, cfg, p, week[0], now) * scale / 100 + move_add_back(conn, p, piece_start, c7)
+    return min(part * scale / 100, left)
 
 
 def week_use(conn: sqlite3.Connection, cfg: Config, account: str, now: float) -> dict:

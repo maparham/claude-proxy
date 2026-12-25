@@ -191,14 +191,15 @@ def test_after_the_reset_the_next_part_is_less_what_was_borrowed(env):
     assert week(conn, cfg, ids["alice"], now=after).limit == pytest.approx(OWN + NEXT - 0.4)
 
 
-def test_debt_does_not_follow_capacity_or_rate_changes_after_the_reset(env):
+def test_what_is_left_does_not_follow_capacity_or_rate_changes_after_the_reset(env):
+    """The week before is counted at the rate and capacity recorded for it, so the left after the reset stays."""
     conn, cfg, ids, t = env
     borrowed(conn, cfg, ids, t)
     after = RESET7 + 600
     at(conn, after - 300, 0, resets=RESET7 + 7 * DAY)
     req(conn, ids["admin"], after - 200, i=500)          # the rate halves: 500 tokens moved a whole point
     at(conn, after - 100, 1, resets=RESET7 + 7 * DAY)
-    assert week(conn, cfg, ids["alice"], now=after).limit == pytest.approx(NEXT - (0.4 - OWN))
+    assert week(conn, cfg, ids["alice"], now=after).limit == pytest.approx(OWN + NEXT - 0.4)
 
 
 def test_a_pass_that_never_borrowed_gets_its_whole_next_part(env):

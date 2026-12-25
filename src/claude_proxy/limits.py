@@ -15,7 +15,8 @@ import time
 from dataclasses import dataclass
 
 from . import db, quota, tickets, trials
-from .capacity import _capacity, _carries, _legacy_debt, _pass_cap, _week_use, _weighted_since, fresh, pass_left, room, write_week_use
+from .capacity import (_capacity, _carries, _legacy_debt, _pass_cap, _week_use, _weighted_since, fresh, move_add_back, pass_left,
+                       room, write_week_use)
 from .config import Config
 from .forwarder import COUNT_TOKENS_PATH
 from .usage import SUMS, Totals, price_totals
@@ -272,15 +273,6 @@ def _free_room(conn, cfg, t, week, att, rate, capacity, now) -> float | None:
                          margin=cfg.tickets.borrow_margin_pct, exclude=t["id"]))
 
 
-def _move_add_back(conn, t, piece_start: float, c7: float) -> float:
-    """c7 when the pass's latest move recorded its use before (used_before) and falls inside the current piece: pass_left
-    counts that use through used_before and st.current counts it again as the carry, so the left adds it back. A move
-    before the one-allowance change (used_before NULL) adds nothing, as before."""
-    m = conn.execute("SELECT moved_at, used_before FROM ticket_moves WHERE ticket_id=? ORDER BY moved_at DESC, id DESC LIMIT 1",
-                     (t["id"],)).fetchone()
-    return c7 if m is not None and m[1] is not None and m[0] > piece_start else 0.0
-
-
 def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
     """One pass's weekly limit (2026-12-25 one-allowance spec; per pass since 2026-10-28): a pass is one allowance.
 
@@ -302,7 +294,7 @@ def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
     capacity = _capacity(att, now)
     # A pass moved here during this piece counts its tokens from the move, plus what it had used before (its carry).
     c7, _, moved_at = _carry(conn, t, piece_start)
-    left_pts = pass_left(conn, cfg, t, week_start, now) * capacity / 100 + _move_add_back(conn, t, piece_start, c7)
+    left_pts = pass_left(conn, cfg, t, week_start, now) * capacity / 100 + move_add_back(conn, t, piece_start, c7)
     own = min(cap * capacity / 100, left_pts)
     st = LimitState("share_7d", "*", f"{cap:g}", "pct", limit=own, estimated=True, tier=label,
                     resets_at=week_end, reset_in=max(1, math.ceil(week_end - now)), own=own, capacity=capacity,
@@ -310,8 +302,9 @@ def _ticket_7d(conn, cfg, t, now, borrow: bool = False) -> LimitState:
 
     def done() -> LimitState:
         _finish(st)
-        # Used up for good: it has used all that is left of its total, so no reset brings anything back.
-        st.spent = st.exceeded and st.current >= left_pts - 1e-9
+        # Used up for good: it has used all that is left of its total, so no reset brings anything back. Live data only:
+        # used up hands the user over to their next pass for good, which a stale estimate must not decide.
+        st.spent = st.exceeded and not st.no_live_data and st.current >= left_pts - 1e-9
         return st
 
     # Measured from the pass's own tokens at the observed rate, fresh snapshots or not: Anthropic reports utilization in
@@ -703,8 +696,8 @@ def evaluate(conn: sqlite3.Connection, cfg: Config, user_id: int, model: str | N
         if wk is not None and wk.resets_at is not None and wk.capacity is not None:
             # Every week a pass serves in records the rate and capacity its use is measured at (2026-12-25 spec), stale
             # snapshots or not, so pass_left can count that week later however the rate and capacity move.
-            write_week_use(conn, t["id"], wk.resets_at, quota.observed_rate(conn, cfg.pricing, "7d", now, account=t["account"]),
-                           wk.capacity, now)
+            rate = wk.rate or quota.observed_rate(conn, cfg.pricing, "7d", now, account=t["account"])
+            write_week_use(conn, t["id"], wk.resets_at, rate, wk.capacity, now)
         if served is not None:
             served["ticket_id"] = t["id"]
             served["account"] = t["account"]   # the request goes to the account holding its pass (routing.account_for)

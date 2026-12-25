@@ -289,3 +289,54 @@ def test_day_pass_unused_first_part_carries_into_the_second(bw):
     tokens = int(pb.NEXT * 1000) + 100                    # past its second part
     after_reset(conn, ids["alice"], t, tokens, tokens / 1000)
     assert pb.week(conn, cfg, ids["alice"], now=AFTER).limit == pytest.approx(pb.OWN + pb.NEXT)
+
+
+# --- Task 2 fix round 1 -------------------------------------------------------------------------------------------
+
+def test_a_moved_pass_reserves_what_its_own_limit_still_holds(bw):
+    """A pass moved this week with less left than its piece: reserved() holds back exactly own - current, the move
+    carry counted once (it is in used_before and in the use since the move)."""
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week", start=pb.START - 5 * DAY)
+    moved = pb.AT - 500
+    conn.execute("INSERT INTO ticket_moves(ticket_id, moved_at, from_account, to_account, from_share_pct, carry_7d_pts, "
+                 "used_before) VALUES(?,?,?,?,?,?,?)", (t["id"], moved, "default", "default", 5, 0.3,
+                                                        capacity.pass_total(conn, t) - 1.0))
+    pb.use(conn, ids["alice"], t, 100, 1.1)               # 0.1 since the move, on top of the 0.3 carried
+    cfg.tickets.borrow_margin_pct = 100                   # own alone
+    st = pb.week(conn, cfg, ids["alice"])
+    assert st.own == pytest.approx(1.0 * st.capacity / 100 + 0.3) and st.current == pytest.approx(0.4)
+    att = quota.attribution_cached(conn, cfg.pricing, "7d", now=pb.AT, stale_after_s=cfg.quota.stale_after_s, account="default")
+    rate = quota.observed_rate(conn, cfg.pricing, "7d", pb.AT, account="default")
+    week = tickets.week_bounds(conn, cfg, pb.AT, account="default")
+    assert capacity.reserved(conn, cfg, "default", week, att, rate, st.capacity, pb.AT) == pytest.approx(st.own - st.current)
+
+
+def test_stale_estimate_at_what_is_left_is_not_used_up(bw):
+    """used_up hands over for good, so it needs live data: a stale estimate at the whole left only waits."""
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="month")
+    req(conn, ids["alice"], pb.AT, i=int((capacity.pass_total(conn, t) - 0.05) * 1000), ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, pb.AT)
+    after_reset(conn, ids["alice"], t, 100, 0.1)           # 0.1 points this week, past the 0.05 left
+    now = AFTER + cfg.quota.stale_after_s + 1000
+    snap(conn, now - 100, 0, "5h", now + 3000)             # the weekly report is stale
+    st = pb.week(conn, cfg, ids["alice"], now=now)
+    assert st.no_live_data and st.exceeded and not st.spent and not limits.spent(st)
+    assert not limits.used_up(conn, cfg, ids["alice"], now)
+
+
+def test_two_requests_in_a_week_reuse_the_past_weeks_memo(bw, monkeypatch):
+    conn, cfg, ids = bw
+    t = pb.grant(conn, cfg, ids, ids["alice"], length="week")
+    req(conn, ids["alice"], pb.AT, i=100, ticket=t["id"])
+    capacity.write_week_use(conn, t["id"], RESET7, 1000.0, 100.0, pb.AT)
+    after_reset(conn, ids["alice"], t, 50, 0.05)
+    calls = []
+    real = capacity._weighted_since
+    monkeypatch.setattr(capacity, "_weighted_since", lambda *a, **kw: calls.append(a) or real(*a, **kw))
+    assert pb.check(conn, cfg, ids["alice"], now=AFTER) is None
+    n = len(calls)
+    assert n > 0
+    assert pb.check(conn, cfg, ids["alice"], now=AFTER + 5) is None   # the first wrote this week's row
+    assert len(calls) == n
