@@ -1158,7 +1158,9 @@ def revoke(conn: sqlite3.Connection, user_id: int, actor: int | None = None) -> 
 def delete_user(conn: sqlite3.Connection, user_id: int, actor: int | None = None, now: float | None = None) -> int:
     """Remove a revoked user. Their requests stay, anonymized, for gateway-wide cost analysis: no user, session,
     client version, address or content, but the time, model, tokens and cost. Returns how many were anonymized. Tickets stay as sales
-    records with user_id NULL (the FK's ON DELETE SET NULL); a user with an active or queued ticket is not deleted."""
+    records with user_id NULL (the FK's ON DELETE SET NULL); a user with an active or queued ticket is not deleted.
+    Their free trial goes entirely (2026-12-26): its claims, by this account or its email, and its passes, so the
+    email can try again; the trial passes' requests stay, unlinked."""
     now = time.time() if now is None else now
     u = conn.execute("SELECT name, revoked_at FROM users WHERE id=?", (user_id,)).fetchone()
     if u is None or u["revoked_at"] is None:
@@ -1169,6 +1171,14 @@ def delete_user(conn: sqlite3.Connection, user_id: int, actor: int | None = None
     conn.execute("DELETE FROM request_contents WHERE request_id IN (SELECT id FROM requests WHERE user_id=?)", (user_id,))
     n = conn.execute("UPDATE requests SET user_id=NULL, session_id=NULL, client_version=NULL, ip=NULL WHERE user_id=?",
                      (user_id,)).rowcount
+    email = conn.execute("SELECT lower(coalesce(email, name)) FROM users WHERE id=?", (user_id,)).fetchone()[0]
+    conn.execute("DELETE FROM trial_claims WHERE user_id=? OR lower(email)=?", (user_id, email))
+    trial = "SELECT id FROM tickets WHERE user_id=? AND trial=1"
+    conn.execute(f"UPDATE requests SET ticket_id=NULL WHERE ticket_id IN ({trial})", (user_id,))
+    for table in ("ticket_moves", "ticket_bonuses"):
+        conn.execute(f"DELETE FROM {table} WHERE ticket_id IN ({trial})", (user_id,))
+    conn.execute(f"UPDATE orders SET ticket_id=NULL WHERE ticket_id IN ({trial})", (user_id,))
+    conn.execute("DELETE FROM tickets WHERE user_id=? AND trial=1", (user_id,))   # pass_borrows, pass_week_use cascade
     # Their Telegram chat and its messages go too (cascade); the FK alone would only unlink the chat.
     conn.execute("DELETE FROM telegram_chats WHERE user_id=?", (user_id,))
     conn.execute("DELETE FROM users WHERE id=?", (user_id,))   # limits, sessions, titles and prompts cascade; tickets keep user_name

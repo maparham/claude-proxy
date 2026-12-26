@@ -61,14 +61,21 @@ def test_claim_refused_when_off_or_after_a_pass(env):
         trials.claim(conn, cfg, user(conn, ids["alice"]), NOW)
 
 
-def test_same_email_after_delete_gets_no_second_trial(env):
+def test_deleting_a_user_deletes_their_trial_so_the_email_can_try_again(env):
+    # Changed 2026-12-26: an admin's delete takes the trial claims and trial passes with it.
     conn, cfg, ids = env
     bob = new_user(conn, "bob@example.com")
     trials.claim(conn, cfg, user(conn, bob), NOW)
+    t = trials.start(conn, cfg, bob, NOW + 60)
+    conn.execute("INSERT INTO requests(user_id, started_at, ended_at, method, path, ticket_id) VALUES(?,?,?,'POST','/v1/messages',?)",
+                 (bob, NOW + 70, NOW + 71, t["id"]))
     revoke(conn, bob)
-    delete_user(conn, bob, now=NOW)
+    delete_user(conn, bob, now=NOW + 7200)
+    assert conn.execute("SELECT COUNT(*) FROM trial_claims").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM tickets WHERE trial=1").fetchone()[0] == 0
+    assert conn.execute("SELECT ticket_id FROM requests WHERE started_at=?", (NOW + 70,)).fetchone()[0] is None   # kept, anonymized
     bob2 = new_user(conn, "Bob@example.com")
-    assert trials.offer(conn, cfg, user(conn, bob2), NOW)["reason"] == "used"
+    assert trials.offer(conn, cfg, user(conn, bob2), NOW + 7200)["reason"] is None
 
 
 def test_daily_cap_counts_self_claims_in_24h(env):
