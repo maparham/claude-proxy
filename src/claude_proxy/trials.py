@@ -376,7 +376,7 @@ def claim_mail_text(conn: sqlite3.Connection, cfg: Config, claim: dict, lang: st
     setup = orders.setup_guide(cfg, {"lang": lang})
     if lang == "fa":
         tier = orders.fa_label(cfg, s.tier)
-        lines = [f"آزمایش رایگان شما آماده است: {_length(s.duration_min, 'fa')} با بسته {tier}، بدون پرداخت.", "",
+        lines = [f"استفاده رایگان شما آماده است: {_length(s.duration_min, 'fa')} با بسته {tier}، بدون پرداخت.", "",
                  "با اولین درخواست شما در کلاد شروع می‌شود" + (f"، یا وقتی در داشبورد ({dash}) «شروع از الان» را بزنید." if dash else "."),
                  f"تا {tickets.terms_date(claim['expires_at'], 'fa')} شروعش کنید، وگرنه از دست می‌رود."]
         if s.follow_pct > 0:
