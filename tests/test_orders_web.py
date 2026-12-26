@@ -905,3 +905,29 @@ def test_a_price_cell_shows_the_referral_discount_and_keeps_a_sales_regular_pric
     assert '<s class="muted">EUR 10</s> <b>EUR 7.2</b>' in sale and "20% offer discount + 10% referral discount" in sale
     none = _app_fn(tmp_path, fns, stubs + f"var out = priceCell({json.dumps(week)}, 'EUR', null);")
     assert "<s" not in none and "<b>EUR 8</b>" in none and "referral" not in none
+
+
+# ---------- the admin's delete: the reason, by email ----------
+
+async def test_admin_delete_needs_a_reason_and_mails_it(env, sent):
+    gw, conn, cfg, ids, keys = env
+    conn.execute("UPDATE users SET email='alice@example.com' WHERE id=?", (ids["alice"],))
+    from claude_proxy import db as dbm
+    bob = dbm.create_user(conn, "bob")[0]
+    conn.execute("UPDATE users SET email='bob@example.com' WHERE id=?", (bob,))
+    orders.create(conn, cfg, tier="lite", length="week", currency="USD", name="alice", email="alice@example.com",
+                  user_id=ids["alice"], lang="fa", terms_version="v1")
+    async with admin_client(gw) as c:
+        for reason in (None, "", "abuse"):
+            body = {"confirm": "alice"} | ({} if reason is None else {"reason": reason})
+            r = await c.post(f"/api/admin/users/{ids['alice']}/delete", json=body)
+            assert r.status_code == 400 and "reason" in r.json()["error"]
+        assert (await c.post(f"/api/admin/users/{ids['alice']}/delete", json={"confirm": "alice", "reason": "inactivity"})).status_code == 200
+        assert (await c.post(f"/api/admin/users/{bob}/delete", json={"confirm": "bob", "reason": "none"})).status_code == 200
+    await drain()
+    assert sent == [("alice@example.com", "حساب شما حذف شد")]   # her last order was in Persian; bob: no email
+
+
+def test_deleted_mail_text_names_the_reason():
+    for key, (en, fa) in orders.DELETE_REASONS.items():
+        assert en in orders.deleted_mail_text(key, "en")[1] and fa in orders.deleted_mail_text(key, "fa")[1]

@@ -598,7 +598,7 @@ async def test_an_admin_delete_removes_the_clerk_user_too(env):
         r = await c.post("/api/login", json={"username": "admin", "password": PW})
         c.headers["x-csrf-token"] = r.json()["csrf"]
         name = conn.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone()[0]
-        r = await c.post(f"/api/admin/users/{uid}/delete", json={"confirm": name})
+        r = await c.post(f"/api/admin/users/{uid}/delete", json={"confirm": name, "reason": "none"})
     assert r.status_code == 200, r.text
     assert not conn.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone()
     assert fake.deleted == ["user_1"]
@@ -628,7 +628,7 @@ async def test_a_self_deleted_email_signs_up_again(env):
     async with app(gw) as c:
         r = await c.post("/api/login", json={"username": "admin", "password": PW})
         c.headers["x-csrf-token"] = r.json()["csrf"]
-        assert (await c.post(f"/api/admin/users/{uid}/delete", json={"confirm": "new@example.com"})).status_code == 200
+        assert (await c.post(f"/api/admin/users/{uid}/delete", json={"confirm": "new@example.com", "reason": "none"})).status_code == 200
     fake.users["user_10"] = ("new@example.com", "verified")
     async with app(gw) as c:
         assert (await signed_in(c, "user_10"))["id"] != uid

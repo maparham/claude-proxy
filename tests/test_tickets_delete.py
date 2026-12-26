@@ -35,9 +35,9 @@ async def test_web_delete_needs_the_typed_name(db, cfg):
     async with admin_client(gw) as c:
         r = await c.post(f"/api/admin/users/{ids['alice']}/delete", json={})
         assert r.status_code == 400 and "Type the user's name" in r.json()["error"]
-        r = await c.post(f"/api/admin/users/{ids['alice']}/delete", json={"confirm": "Alice"})
+        r = await c.post(f"/api/admin/users/{ids['alice']}/delete", json={"confirm": "Alice", "reason": "none"})
         assert r.status_code == 400
-        r = await c.post(f"/api/admin/users/{ids['alice']}/delete", json={"confirm": "alice"})
+        r = await c.post(f"/api/admin/users/{ids['alice']}/delete", json={"confirm": "alice", "reason": "none"})
         assert r.status_code == 200
     assert conn.execute("SELECT user_name FROM tickets WHERE id=?", (t["id"],)).fetchone()[0] == "alice"
 
@@ -101,7 +101,7 @@ async def test_admin_deletes_a_live_user_with_passes(db, cfg):
     active = tickets.grant(conn, cfg, ids["admin"], user(conn, bob), "lite", "day", "USD", now=now - 3600, terms_version="v1")
     queued = tickets.grant(conn, cfg, ids["admin"], user(conn, bob), "lite", "day", "USD", now=now - 3600, terms_version="v1")
     async with admin_client(gw) as c:   # not revoked, passes live: one step all the same
-        r = await c.post(f"/api/admin/users/{bob}/delete", json={"confirm": "bob"})
+        r = await c.post(f"/api/admin/users/{bob}/delete", json={"confirm": "bob", "reason": "none"})
     assert r.status_code == 200, r.text
     assert not conn.execute("SELECT 1 FROM users WHERE id=?", (bob,)).fetchone()
     rows = conn.execute("SELECT user_id, cancelled_at IS NOT NULL FROM tickets WHERE id IN (?,?)", (active["id"], queued["id"])).fetchall()

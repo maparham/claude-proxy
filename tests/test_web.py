@@ -244,9 +244,9 @@ async def test_delete_any_user_and_anonymize_their_history(env):
     gw, conn, ids, keys = env
     conn.execute("INSERT INTO limits(user_id, kind, scope, value, unit, updated_at) VALUES(?,?,?,?,?,0)", (ids["bob"], "requests_daily", "*", "5", "count"))
     async with admin_client(gw) as c:
-        assert (await c.post(f"/api/admin/users/{ids['admin']}/delete", json={"confirm": "admin"})).status_code == 400   # not yourself
+        assert (await c.post(f"/api/admin/users/{ids['admin']}/delete", json={"confirm": "admin", "reason": "none"})).status_code == 400   # not yourself
         conn.execute("UPDATE requests SET ip='1.2.3.4' WHERE user_id=?", (ids["bob"],))
-        r = await c.post(f"/api/admin/users/{ids['bob']}/delete", json={"confirm": "bob"})
+        r = await c.post(f"/api/admin/users/{ids['bob']}/delete", json={"confirm": "bob", "reason": "none"})
         assert r.status_code == 200 and r.json()["anonymized_requests"] == 1
         names = [u["name"] for u in (await c.get("/api/users")).json()["users"]]
     assert "bob" not in names

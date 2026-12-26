@@ -2931,11 +2931,12 @@ async function grantTrial(u, confirm = false) {
 function deleteDialog(u) {
   const d = openDialog(`<h3>${t("users.delete_title", { name: bdi(u.name) })}</h3>
     <p>${t("users.delete_body")}</p>
-    <form id="f-del" class="form-grid"><label>${t("users.delete_type", { name: `<b>${bdi(u.name)}</b>` })}<input type="text" name="confirm" autocomplete="off" required></label>
+    <form id="f-del" class="form-grid"><label>${t("users.delete_reason")}<select name="reason" required><option value="">${t("users.delete_reason_pick")}</option>${["inactivity", "request", "duplicate", "incomplete", "none"].map((r) => `<option value="${r}">${t(`users.delete_reason_${r}`)}</option>`).join("")}</select></label>
+    <label>${t("users.delete_type", { name: `<b>${bdi(u.name)}</b>` })}<input type="text" name="confirm" autocomplete="off" required></label>
     <button class="btn danger" type="submit">${t("users.delete")}</button></form><div class="error" id="del-err"></div><p><button class="btn" data-close>${t("app.cancel")}</button></p>`);
   $("#f-del", d).onsubmit = async (e) => {
     e.preventDefault();
-    try { await api(`/api/admin/users/${u.id}/delete`, { method: "POST", body: { confirm: new FormData(e.target).get("confirm") } }); d.close(); render(); }
+    try { await api(`/api/admin/users/${u.id}/delete`, { method: "POST", body: { confirm: new FormData(e.target).get("confirm"), reason: new FormData(e.target).get("reason") } }); d.close(); render(); }
     catch (err) { $("#del-err", d).textContent = err.message; }
   };
 }

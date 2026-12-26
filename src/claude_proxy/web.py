@@ -1572,11 +1572,19 @@ def create_dashboard_app(gw: Gateway) -> FastAPI:
         if action == "routes_key_remove":
             return {"ok": True, "removed": db.remove_routes_key(conn, u["id"], actor["id"])}
         if action == "delete":
-            if str((await _json(request)).get("confirm", "")) != u["name"]:
+            body = await _json(request)
+            if str(body.get("confirm", "")) != u["name"]:
                 fail(400, "Type the user's name to confirm.")
             if u["id"] == actor["id"]:
                 fail(400, "You cannot delete your own account.")
-            return {"ok": True, "anonymized_requests": await delete_account(dict(u), actor["id"])}
+            reason = body.get("reason")
+            if reason != "none" and reason not in orders.DELETE_REASONS:
+                fail(400, "Pick a reason, or choose not to send an email.")
+            target = None if reason == "none" else orders.deleted_mail_target(conn, u)   # before the delete unlinks their orders
+            n = await delete_account(dict(u), actor["id"])
+            if target:
+                mail.spawn(orders.send_deleted(conn, cfg, *target, reason))
+            return {"ok": True, "anonymized_requests": n}
         if action == "ungate":   # also while tickets are off: the way out of "Tickets are paused"
             ticket_call(tickets.ungate, conn, actor["id"], u["id"], end_live=not cfg.tickets.enabled)
             return {"ok": True}

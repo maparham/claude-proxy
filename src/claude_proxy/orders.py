@@ -608,6 +608,47 @@ async def send_welcome(conn: sqlite3.Connection, cfg: Config, to: str, lang: str
         logger.warning("welcome mail to %s failed: %s", to, e)
 
 
+# The reasons an admin picks from when deleting an account, each the end of the mail's "deleted because …" line.
+# Terms violations and abuse are not here: those will block the account instead.
+DELETE_REASONS = {
+    "inactivity": ("it had not been used for a long time.", "مدت زیادی از آن استفاده نشده بود."),
+    "request": ("you asked us to delete it.", "خودتان حذف آن را خواسته بودید."),
+    "duplicate": ("you have another account with us; please use that one.", "حساب دیگری نزد ما دارید؛ لطفاً از همان استفاده کنید."),
+    "incomplete": ("its sign-up was never completed.", "ثبت‌نام آن هیچ‌وقت کامل نشد."),
+}
+
+
+def deleted_mail_text(reason: str, lang: str) -> tuple[str, str]:
+    """(subject, body) telling a user an admin deleted their account, and why (a DELETE_REASONS key)."""
+    en, fa = DELETE_REASONS[reason]
+    if lang == "fa":
+        return "حساب شما حذف شد", (f"حساب شما حذف شد، چون {fa}\n\n"
+                                   "هر وقت بخواهید می‌توانید با همین ایمیل دوباره ثبت‌نام کنید، به‌عنوان حساب تازه.\n")
+    return "Your account has been deleted", (f"Your account has been deleted because {en}\n\n"
+                                             "You can sign up again with this email whenever you like, as a new account.\n")
+
+
+def deleted_mail_target(conn: sqlite3.Connection, user) -> tuple[str, str] | None:
+    """(address, language) for the deletion mail, read before the delete: the account's email (or an email-shaped
+    name) and the language of their latest order, else English. No address: None."""
+    to = (user["email"] or user["name"] or "").strip()
+    if not EMAIL.match(to):
+        return None
+    row = conn.execute("SELECT lang FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 1", (user["id"],)).fetchone()
+    return to, "fa" if row and row[0] == "fa" else "en"
+
+
+async def send_deleted(conn: sqlite3.Connection, cfg: Config, to: str, lang: str, reason: str) -> None:
+    """After an admin's delete: tell the user, with the reason picked. No [email]: nothing. A failure is logged."""
+    if cfg.email is None:
+        return
+    subject, body = deleted_mail_text(reason, lang)
+    try:
+        await asyncio.to_thread(mail.send, mail.servers(conn, cfg.email), to, subject, body)
+    except Exception as e:
+        logger.warning("deletion mail to %s failed: %s", to, e)
+
+
 async def dispatch(conn: sqlite3.Connection, cfg: Config, order_id: int) -> None:
     """Send the order's pending emails, after the response. Each send runs in a thread (a slow mail server never
     blocks the loop); its result is written back here, on the loop, the only place the shared connection is used."""
