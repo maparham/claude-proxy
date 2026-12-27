@@ -1,0 +1,335 @@
+"""scripts/gclaude-forward.py, the per-session 127.0.0.1 forwarder, driven as a real subprocess against fake upstreams."""
+import hashlib
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "gclaude-forward.py"
+SHORT = ["--connect-timeout", "1", "--stall-timeout", "1"]   # the real ones are 5 s: too slow for tests
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Upstream:
+    """A fake gateway. Records (method, path, sha256 of the body, lower-cased headers) of each request."""
+
+    def __init__(self, name="up", refuse=False, port=None, stall_upload=False):
+        self.name = name
+        self.status = 200
+        self.server_header = None   # the `server:` header of every answer
+        self.stall_upload = stall_upload   # accept the request, then never read its body
+        self.chunks = None          # answer with these chunks, chunk_delay apart, instead of a plain body
+        self.chunk_delay = 0.0
+        self.delay = 0.0            # seconds before answering
+        self.requests = []
+        self.upload_sizes = []
+        self.server = None
+        self.port = port or free_port()
+        if not refuse:
+            self.listen()
+
+    def listen(self):
+        up = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def handle_any(self):
+                if up.stall_upload:
+                    up.requests.append((self.command, self.path, None, {}))
+                    time.sleep(30)
+                    return
+                n = int(self.headers.get("Content-Length") or 0)
+                h = hashlib.sha256()
+                got = 0
+                while got < n:
+                    piece = self.rfile.read(min(1 << 20, n - got))
+                    if not piece:
+                        break
+                    h.update(piece)
+                    got += len(piece)
+                up.upload_sizes.append(got)
+                up.requests.append((self.command, self.path, h.hexdigest(), {k.lower(): v for k, v in self.headers.items()}))
+                time.sleep(up.delay)
+                self.send_response(up.status)
+                if up.server_header:
+                    self.send_header("Server", up.server_header)
+                if up.chunks is not None:
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for i, c in enumerate(up.chunks):
+                        if i:
+                            time.sleep(up.chunk_delay)
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                body = ("from " + up.name).encode()
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = handle_any
+
+        class S(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def server_bind(self):   # a tiny receive window, so a stalled upload really blocks the sender
+                if up.stall_upload:
+                    self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                super().server_bind()
+
+        self.server = S(("127.0.0.1", self.port), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.port
+
+    @property
+    def netloc(self):
+        return "127.0.0.1:%d" % self.port
+
+    def paths(self):
+        return [(m, p) for m, p, _, _ in self.requests]
+
+    def close(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+
+
+_procs = []
+
+
+@pytest.fixture(autouse=True)
+def cleanup(tmp_path):
+    ups = []
+    yield ups
+    for p in _procs:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+    _procs.clear()
+    for u in ups:
+        u.close()
+
+
+@pytest.fixture
+def upstream(cleanup):
+    def make(*a, **kw):
+        u = Upstream(*a, **kw)
+        cleanup.append(u)
+        return u
+    return make
+
+
+def start_forwarder(primary, secondary, start="primary", probe_interval=30, watch_pid=None, tmp=None, extra=()):
+    tmp = tmp or Path(os.environ.get("TMPDIR", "/tmp"))
+    pf = tmp / ("port-%d" % time.time_ns())
+    cmd = [sys.executable, str(SCRIPT), "--primary", primary.url, "--secondary", secondary.url, "--start", start,
+           "--watch-pid", str(watch_pid or os.getpid()), "--port-file", str(pf), "--probe-interval", str(probe_interval),
+           *SHORT, *extra]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    _procs.append(proc)
+    deadline = time.time() + 5
+    while not pf.exists():
+        assert proc.poll() is None and time.time() < deadline, "forwarder did not start"
+        time.sleep(0.02)
+    return proc, int(pf.read_text())
+
+
+def call(port, method="GET", path="/v1/models", body=None, headers=None, timeout=15):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data, r
+
+
+def test_forwards_to_the_primary_byte_for_byte(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    body = os.urandom(2 * 1024 * 1024)
+    status, data, resp = call(port, "POST", "/v1/messages", body, {"x-api-key": "sk-secret", "anthropic-version": "2023-06-01"})
+    assert (status, data) == (200, b"from primary")
+    assert resp.getheader("Content-Type") == "text/plain"
+    [(method, path, sha, headers)] = a.requests
+    assert (method, path, sha) == ("POST", "/v1/messages", hashlib.sha256(body).hexdigest())
+    assert headers["x-api-key"] == "sk-secret" and headers["anthropic-version"] == "2023-06-01"
+    assert headers["host"] == a.netloc and headers["content-length"] == str(len(body))
+    assert b.requests == []
+
+
+def test_fails_over_when_the_primary_refuses_and_stays_there(upstream, tmp_path):
+    a, b = upstream("primary", refuse=True), upstream("secondary")
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    assert call(port, "POST", "/v1/messages", b"x")[:2] == (200, b"from secondary")
+    revived = upstream("primary-back", port=a.port)   # the primary comes back: it is not tried until a probe passes
+    assert call(port, "POST", "/v1/messages", b"y")[:2] == (200, b"from secondary")
+    assert len(b.requests) == 2 and revived.requests == []
+
+
+@pytest.mark.parametrize("status,server", [(521, None), (522, None), (523, None), (530, None), (502, "cloudflare")])
+def test_fails_over_on_cloudflare_origin_errors(upstream, tmp_path, status, server):
+    a, b = upstream("primary"), upstream("secondary")
+    a.status, a.server_header = status, server
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    assert call(port, "POST", "/v1/messages", b"hello")[:2] == (200, b"from secondary")
+    assert b.requests[0][2] == hashlib.sha256(b"hello").hexdigest()   # replayed with its body
+    assert call(port, "GET")[:2] == (200, b"from secondary") and a.paths() == [("POST", "/v1/messages")]
+
+
+def test_does_not_replay_a_gateway_502(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    a.status = 502
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    status, data, _ = call(port, "POST", "/v1/messages", b"hello")
+    assert (status, data) == (502, b"from primary")
+    assert b.requests == []
+
+
+def test_fails_over_when_the_upload_stalls(upstream, tmp_path):
+    a, b = upstream("primary", stall_upload=True), upstream("secondary")
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    t = time.time()
+    status, data, _ = call(port, "POST", "/v1/messages", os.urandom(32 * 1024 * 1024))
+    assert (status, data) == (200, b"from secondary") and time.time() - t < 8
+    assert len(a.requests) == 1
+
+
+def test_returns_to_the_primary_after_the_probe_passes(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    _, port = start_forwarder(a, b, start="secondary", probe_interval=1, tmp=tmp_path)
+    assert call(port)[:2] == (200, b"from secondary") and a.requests == []
+    time.sleep(2.5)
+    assert ("POST", "/health") in a.paths() and 65536 in a.upload_sizes
+    assert call(port)[:2] == (200, b"from primary")
+
+
+def test_does_not_return_while_the_probe_fails(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    a.status = 521
+    _, port = start_forwarder(a, b, start="secondary", probe_interval=1, tmp=tmp_path)
+    time.sleep(1.8)
+    assert ("POST", "/health") in a.paths()
+    assert call(port)[:2] == (200, b"from secondary")
+
+
+def test_streams_chunks_as_they_arrive(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    a.chunks, a.chunk_delay = [b"data: one\n\n", b"data: two\n\n"], 1.0
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    t = time.time()
+    c.request("POST", "/v1/messages", body=b"{}")
+    r = c.getresponse()
+    first = r.read1(65536)
+    assert first == b"data: one\n\n" and time.time() - t < 0.8
+    assert r.getheader("Transfer-Encoding") == "chunked"
+    assert r.read() == b"data: two\n\n" and time.time() - t >= 1.0
+
+
+def test_concurrent_requests(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    a.delay = 1.0
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(call(port, "POST", "/v1/messages", b"{}")[:2])) for _ in range(2)]
+    t = time.time()
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert time.time() - t < 1.8
+    assert results == [(200, b"from primary")] * 2
+
+
+def test_both_down_gives_a_502_naming_both_hosts(upstream, tmp_path):
+    a, b = upstream("primary", refuse=True), upstream("secondary", refuse=True)
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    status, data, resp = call(port, "POST", "/v1/messages", b"{}")
+    assert status == 502 and resp.getheader("Content-Type") == "application/json"
+    assert json.loads(data) == {"type": "error", "error": {
+        "type": "api_error", "message": "gclaude: neither %s nor %s answers" % (a.netloc, b.netloc)}}
+
+
+def test_replies_504_when_no_headers_come_and_does_not_switch(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    a.delay = 3
+    _, port = start_forwarder(a, b, tmp=tmp_path, extra=["--header-timeout", "1"])
+    assert call(port, "POST", "/v1/messages", b"{}")[0] == 504
+    assert b.requests == []
+
+
+def test_exits_when_the_watched_pid_is_gone(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    sleeper = subprocess.Popen(["sleep", "60"])
+    proc, _ = start_forwarder(a, b, watch_pid=sleeper.pid, tmp=tmp_path)
+    time.sleep(0.5)
+    assert proc.poll() is None
+    sleeper.kill()
+    sleeper.wait()   # reaped: a zombie still answers os.kill(pid, 0)
+    t = time.time()
+    proc.wait(timeout=6)
+    assert time.time() - t < 6
+
+
+def local_non_loopback_address():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))   # picks the outgoing interface; sends nothing
+        addr = s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None if addr.startswith("127.") or addr == "0.0.0.0" else addr
+
+
+def test_binds_loopback_only(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    addr = local_non_loopback_address()
+    if addr is None:
+        pytest.skip("no non-loopback local address")
+    with pytest.raises(OSError):
+        socket.create_connection((addr, port), timeout=2)
+    assert call(port)[:2] == (200, b"from primary")
+
+
+def test_ignores_proxy_environment(upstream, tmp_path, monkeypatch):
+    a, b = upstream("primary"), upstream("secondary")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    assert call(port)[:2] == (200, b"from primary")
+
+
+def test_logs_only_the_switch(upstream, tmp_path):
+    a, b = upstream("primary", refuse=True), upstream("secondary")
+    log = tmp_path / "fwd.log"
+    _, port = start_forwarder(a, b, tmp=tmp_path, extra=["--log", str(log)])
+    call(port, "POST", "/v1/messages", b"secret-body", {"x-api-key": "sk-secret"})
+    assert log.read_text() == "gclaude-forward: now using %s\n" % b.netloc
