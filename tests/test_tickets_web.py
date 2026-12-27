@@ -243,7 +243,7 @@ async def test_pricing_api_is_public_and_says_only_prices_and_sold_out(env):
         and lite["lengths"]["week"]["discount_ends_at"] is None
     standard = next(t for t in p["tiers"] if t["tier"] == "standard")
     assert (standard["compare"], standard["compare_pct"]) == ("Claude Pro", 25)   # its size, 0.25 Claude Pro weeks
-    assert p["week_split"] is None   # no quota data: the terms keep their general line
+    assert "week_split" not in p
     text = r.text
     for leaked in ("utilization", "alice", "sold_now", "shares", "share_pct", "share_5h_pct", "compare_ratio"):
         assert leaked not in text
@@ -370,22 +370,6 @@ async def test_me_tickets_lists_past_tickets_newest_first(env):
     assert past[0] == {"tier": "lite", "label": "Lite", "trial": False, "how": "cancelled", "starts_at": gone["starts_at"], "ended_at": now - DAY,
                        "amount": gone["amount"], "currency": "EUR", "tokens": {"weighted": 0.0, "raw": 0}}   # no ids, no shares
 
-
-async def test_order_terms_split_from_the_pricing_payloads(env):
-    """The order terms: a pass is one allowance, so one part for every length; from now on the public page, from the end
-    of the queue when signed in. `resets` stays, for where the account's week turns."""
-    gw, conn, cfg, ids, keys = env
-    now = int(time.time())
-    conn.execute("INSERT INTO quota_snapshots(observed_at, source, bucket, utilization_pct, resets_at) VALUES(?,?,?,?,?)",
-                 (now - 60, "header", "7d", 10, now + DAY))
-    t = tickets.grant(conn, cfg, ids["admin"], user(conn, ids["alice"]), "lite", "week", "EUR", now=now, terms_version="v1")
-    async with asgi_client(create_dashboard_app(gw)) as c:
-        public = (await c.get("/api/pricing")).json()["week_split"]
-        mine = (await c.get("/api/me/tickets", headers=bearer(keys["alice"]))).json()["prices"]["week_split"]
-    assert public["week"] == [1.0] and public["month"] == [1.0]
-    assert public["resets"][:2] == [now + DAY, now + 8 * DAY]   # where the parts split
-    assert mine["starts_at"] == t["effective_end"] and mine["resets"][0] == now + 8 * DAY   # queued past one reset
-    assert mine["week"] == [1.0]
 
 
 async def test_pricing_api_says_the_servers_time(env):

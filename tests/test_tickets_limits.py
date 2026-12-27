@@ -630,9 +630,8 @@ def test_set_size_5h_rejects_bad_values(db):
         tickets.set_size_5h(conn, cfg, "nope", 0.05, ids["admin"])
 
 
-def test_order_split_gives_each_week_its_fraction_of_the_ticket(db):
-    """The order terms: a pass is one allowance (2026-12-25), so every length is one part whatever resets it crosses;
-    `resets` still lists the account's."""
+def test_order_split_gives_each_length_one_part(db):
+    """The order terms: a pass is one allowance (2026-12-25), so every length is one part whatever resets it crosses."""
     conn, cfg, ids = seeded(db)
     assert tickets.order_split(conn, cfg, NOW, now=NOW, account="default") is None   # no weekly reset known yet
     fresh(conn, NOW - 600)
@@ -640,7 +639,7 @@ def test_order_split_gives_each_week_its_fraction_of_the_ticket(db):
     assert "first_reset" not in s and s["week"] == [1.0]
     assert s["day"] == s["week"] == s["month"] == [1.0]
     later = tickets.order_split(conn, cfg, RESET7 + 2 * DAY, now=NOW, account="default")   # queued past this reset: the next one is first
-    assert later["week"] == [1.0] and later["resets"][0] == RESET7 + 7 * DAY
+    assert later["week"] == [1.0] and "resets" not in later
 
 
 def test_terms_text_is_the_order_dialogs_terms(db):

@@ -176,13 +176,11 @@ def week_split(conn, cfg: Config, share_pct: float, starts_at: int, ends_at: int
 
 def order_split(conn, cfg: Config, starts_at: float, now: float | None = None, *, account: str) -> dict | None:
     """What a buyer is told before ordering: per length, [1.0] (a pass is one allowance whatever Anthropic's weeks it
-    crosses, 2026-12-25) once the week is known, else []; and `resets`: the account's weekly resets after `starts_at`
-    and within the longest length, projected forward in 7-day steps. None without a known weekly reset."""
+    crosses, 2026-12-25) once the week is known, else []. None without a known weekly reset."""
     now = _now(now)
-    if (wb := week_bounds(conn, cfg, now, account=account)) is None:
+    if week_bounds(conn, cfg, now, account=account) is None:
         return None
-    first = wb[1] + max(0, -(-(starts_at - wb[1]) // (7 * DAY))) * 7 * DAY   # the first reset at or after the start
-    out = {"starts_at": starts_at, "resets": [first + k * 7 * DAY for k in range(6) if first + k * 7 * DAY < starts_at + max(LENGTHS.values()) * DAY]}
+    out = {}
     for length, days in LENGTHS.items():
         parts = week_split(conn, cfg, 7 / days, int(starts_at), int(starts_at) + days * DAY, now, account=account) or []
         out[length] = [1.0] if parts else []   # a pass is one allowance whatever reset it crosses (2026-12-25)
@@ -1595,6 +1593,4 @@ def price_table(conn: sqlite3.Connection, cfg: Config, now: float, currency: str
         compare_pct = round(eff[tid]["size"] * 100) if eff[tid]["size"] is not None else None
         tiers.append({"tier": tid, "label": t.label, "compare": "Claude Pro", "compare_pct": compare_pct, "lengths": lengths})
     return {"currency": currency, "rate_set_at": rate["set_at"], "how_to_buy": cfg.tickets.how_to_buy, "tiers": tiers, "vat_percent": vat,
-            "recommended": rec if (rec := recommended(conn, cfg)) and next(x for x in tiers if x["tier"] == rec["tier"])["lengths"][rec["length"]] else None,
-            "week_split": order_split(conn, cfg, now if starts_at is None else max(now, starts_at), now, account=best)
-            if (best := placement.best_account(conn, cfg, now, ctx_now)) else None}
+            "recommended": rec if (rec := recommended(conn, cfg)) and next(x for x in tiers if x["tier"] == rec["tier"])["lengths"][rec["length"]] else None}
