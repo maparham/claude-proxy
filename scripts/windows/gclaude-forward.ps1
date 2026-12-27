@@ -14,7 +14,7 @@
 # gclaude.cmd creates the lease before starting it and removes it when the session ends or when it gave up waiting
 # for the port (typed in a cmd window, gclaude runs in that window's own cmd.exe, which goes on). A lease already
 # gone when it is ready to write the port: it exits without writing it. It touches the lease every 10 minutes, so
-# gclaude.cmd's sweep of leftovers a day or more old (a closed console window leaves its files) spares it. On exit
+# gclaude.cmd's sweep of leftovers two or more days old (a closed console window leaves its files) spares it. On exit
 # it removes its files. A start that fails (a bad argument, no listener, PowerShell's constrained language) leaves
 # PORTFILE.fail, so gclaude.cmd stops waiting for the port at once.
 # gclaude.cmd starts it before its own /health check, so PowerShell's slow start overlaps that; it starts on -Start
