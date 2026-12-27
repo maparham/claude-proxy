@@ -713,7 +713,12 @@ if mode == "on":
                 'if [ "$code" = 200 ] && [ "$models" != /dev/null ]; then "$gw" models --gclaude "$models" >/dev/null 2>&1; fi\n'
                 '[ "$models" = /dev/null ] || rm -f "$models"\n'
                 "# gclaude --url URL (or --url=URL): this start on URL, passed as settings of its own, so the relay below stays\n"
-                "# out of it and settings.json is not changed. After --, every argument is Claude Code's.\n"
+                "# out of it and settings.json is not changed. A --settings naming an earlier session's forwarder (below), as\n"
+                "# in an old command line pasted back, is dropped: that port is gone, and this start gets a forwarder of its\n"
+                "# own. After --, every argument is Claude Code's.\n"
+                'stale_fwd() { case $1 in \'{"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:\'*\'"}}\') sp=${1#*127.0.0.1:}; sp=${sp%%\\"*}\n'
+                '  case $sp in ""|*[!0-9]*) return 1 ;; esac ;; *) return 1 ;; esac\n'
+                '  [ "$1" = "{\\"env\\": {\\"ANTHROPIC_BASE_URL\\": \\"http://127.0.0.1:$sp\\"}}" ]; }\n'
                 "url= seen= rest= n=$#\n"
                 'while [ "$n" -gt 0 ]; do\n'
                 '  a=$1; shift; n=$((n - 1))\n'
@@ -722,6 +727,8 @@ if mode == "on":
                 '    --) rest=1; set -- "$@" "$a" ;;\n'
                 '    --url) seen=1; [ "$n" -gt 0 ] && { url=$1; shift; n=$((n - 1)); } ;;\n'
                 '    --url=*) seen=1; url=${a#--url=} ;;\n'
+                '    --settings) if [ "$n" -gt 0 ] && stale_fwd "$1"; then shift; n=$((n - 1)); else set -- "$@" "$a"; fi ;;\n'
+                '    --settings=*) stale_fwd "${a#--settings=}" || set -- "$@" "$a" ;;\n'
                 '    *) set -- "$@" "$a" ;;\n'
                 '  esac\n'
                 'done\n'
@@ -737,8 +744,17 @@ if mode == "on":
                 "# relay, whichever answers now, so a session goes on when the route changes (VPN, network, Cloudflare). It\n"
                 "# starts on the relay when the probe failed and ends a few seconds after this session ($$, which exec keeps).\n"
                 "# Its --settings outranks settings.json, which an ANTHROPIC_BASE_URL in the environment would not. When it\n"
-                "# does not start within 2 s, Claude Code starts on the relay when the probe failed, as before it had one. The\n"
-                "# resume hint then repeats the --settings, so the hint below is left as Claude Code prints it.\n"
+                "# does not start within 2 s, Claude Code starts on the relay when the probe failed, as before it had one.\n"
+                "# Claude Code's resume hint (below) leaves out a --settings given as JSON, as the forwarder's is, but repeats\n"
+                "# a settings file, so with the relay's file the hint is left as Claude Code prints it.\n"
+                "# On exit Claude Code prints \"Resume this session with:\" and then `claude --resume <id>`, ending one line below\n"
+                "# it; there is no setting for the name. gclaude waits for it and puts a g before that claude (ESC[@ inserts\n"
+                "# a column). It does this only where the hint is known to be exactly that line: run in a terminal with no\n"
+                "# arguments, or only -c/--continue or -r/--resume [id], which Claude Code leaves out of the hint (it repeats\n"
+                "# other flags), with the line narrower than the terminal. The hint appears when this folder's transcript\n"
+                "# exists, so a transcript written during the session marks it. Anything else runs claude as before.\n"
+                'hint=; [ -t 0 ] && [ -t 1 ] && case $# in 0) hint=1 ;; 1) case $1 in -c|--continue|-r|--resume) hint=1 ;; esac ;;\n'
+                '  2) case $1 in -r|--resume) case $2 in -*) ;; *) hint=1 ;; esac ;; esac ;; esac\n'
                 'if [ -n "$probe" ]; then\n'
                 '  wait\n'
                 '  start=primary; case $(cat "$probe" 2>/dev/null) in [234]??) ;; *) start=secondary ;; esac\n'
@@ -757,7 +773,7 @@ if mode == "on":
                 '  if [ -n "$fwd" ]; then\n'
                 '    set -- --settings "{\\"env\\": {\\"ANTHROPIC_BASE_URL\\": \\"http://127.0.0.1:$port\\"}}" "$@"\n'
                 '  elif [ -z "$own" ] && [ $start = secondary ] && [ -f "$CLAUDE_CONFIG_DIR/fallback-settings.json" ]; then\n'
-                '    set -- --settings "$CLAUDE_CONFIG_DIR/fallback-settings.json" "$@"\n'
+                '    set -- --settings "$CLAUDE_CONFIG_DIR/fallback-settings.json" "$@"; hint=\n'
                 "  fi\n"
                 "fi\n"
                 'if [ -n "$why" ]; then\n'
@@ -767,14 +783,7 @@ if mode == "on":
                 "fi\n"
                 "# Share commands, plugins, MCP servers, memory and sessions from ~/.claude (see gclaude-sync.py); never stops gclaude.\n"
                 f"python3 {shlex.quote(sync)} sync \"$CLAUDE_CONFIG_DIR\" {shlex.quote(shared)} 2>/dev/null\n"
-                "# On exit Claude Code prints \"Resume this session with:\" and then `claude --resume <id>`, ending one line below\n"
-                "# it; there is no setting for the name. gclaude waits for it and puts a g before that claude (ESC[@ inserts\n"
-                "# a column). It does this only where the hint is known to be exactly that line: run in a terminal with no\n"
-                "# arguments, or only -c/--continue or -r/--resume [id], which Claude Code leaves out of the hint (it repeats\n"
-                "# other flags), with the line narrower than the terminal. The hint appears when this folder's transcript\n"
-                "# exists, so a transcript written during the session marks it. Anything else runs claude as before.\n"
-                'hint=; [ -t 0 ] && [ -t 1 ] && case $# in 0) hint=1 ;; 1) case $1 in -c|--continue|-r|--resume) hint=1 ;; esac ;;\n'
-                '  2) case $1 in -r|--resume) case $2 in -*) ;; *) hint=1 ;; esac ;; esac ;; esac\n'
+                "# The resume hint (see above): gclaude waits for it only where it was found to be that line.\n"
                 'cols=$(stty size 2>/dev/null </dev/tty) && cols=${cols#* } || cols=0\n'
                 '[ -n "$hint" ] && [ "${cols:-0}" -gt 53 ] && mark=$(mktemp "${TMPDIR:-/tmp}/gclaude-start.XXXXXX" 2>/dev/null) || exec claude "$@"\n'
                 "trap : INT   # a ^C inside Claude Code is its own; sh waits for it rather than stopping (exec resets the trap)\n"

@@ -1116,6 +1116,52 @@ def test_gclaude_turns_claude_codes_resume_hint_into_gclaude(stub, home, args, t
     assert not list(tmp.glob("gclaude-start.*"))
 
 
+@pytest.mark.parametrize("args", [[], ["-c"], ["-r", "s"],
+                                  # a command line from an earlier session, pasted back: its forwarder is gone
+                                  ["--settings", '{"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}}', "-r", "s"]])
+def test_gclaude_still_fixes_the_resume_hint_when_it_goes_through_the_forwarder(stub, home, args):
+    """Claude Code leaves a --settings given as JSON out of its hint (2.1.355), so the hint is still
+    `claude --resume <id>`; whether gclaude fixes it depends on the user's own arguments, not the forwarder's."""
+    stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"
+    assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
+    _, _, launcher = gc_paths(home)
+    fake = home / "fakebin"
+    fake.mkdir()
+    work = home / "work"
+    work.mkdir()
+    got = home / "claude-args"
+    (fake / "claude").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {got}\nsleep 0.1\n"
+                                 'd="$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed \'s/[^A-Za-z0-9]/-/g\')"; mkdir -p "$d"; echo "{}" > "$d/s.jsonl"\n'
+                                 "printf '\\nResume this session with:\\nclaude --resume s\\n'\n")
+    (fake / "claude").chmod(0o755)
+    (home / "tmp").mkdir(exist_ok=True)
+    out, rc = run_in_terminal([str(launcher), *args], {"PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(home),
+                                                       "TMPDIR": str(home / "tmp")}, work, 80)
+    assert rc == 0 and out.endswith("claude --resume s\n" + RESUME_FIX), repr(out)
+    sent = got.read_text().split("\n")[:-1]
+    assert sent[0] == "--settings" and FORWARD_URL.match(f"claude started --settings {sent[1]} "), sent
+    assert sent[2:] == (args[2:] if args[:1] == ["--settings"] else args)   # the pasted --settings is not passed on
+    assert no_forwarder_left(home)
+
+
+def test_gclaude_drops_a_pasted_forwarder_url_and_starts_its_own(stub, home):
+    stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"
+    assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
+    _, _, launcher = gc_paths(home)
+    args = record_forwarder_args(home)
+    old = '{"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}}'
+    for given in (["--settings", old], [f"--settings={old}"]):
+        r = run_gclaude(home, launcher, *given, "-p", "hi", env={"GCLAUDE_TEST_FETCH": "1"})
+        first, reply = r.stdout.strip().split("\n")
+        assert FORWARD_URL.match(first) and first.endswith(" -p hi") and "127.0.0.1:1\"" not in first, first
+        assert json.loads(reply) == stub.models
+    assert len(args.read_text().splitlines()) == 2
+    near = '{"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}, "x": "1"}}'   # not the forwarder's: the user's own
+    r = run_gclaude(home, launcher, "--settings", near, "-p", "hi")
+    assert r.stdout.strip() == f"claude started --settings {near} -p hi"
+    assert no_forwarder_left(home)
+
+
 def test_gclaude_launcher_says_when_claude_code_is_missing(stub, home):
     assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
     _, _, launcher = gc_paths(home)
