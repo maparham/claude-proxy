@@ -1335,7 +1335,9 @@ def test_forward_ps1_does_not_return_while_the_probe_fails(ups, tmp_path):
     a, b = ups("primary"), ups("secondary")
     a.status = 521
     _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, start="secondary", probe_interval=1)
-    time.sleep(2.5)
+    deadline = time.time() + 8   # its runspaces start slowly on a busy machine
+    while ("POST", "/health") not in a.paths() and time.time() < deadline:
+        time.sleep(0.1)
     assert ("POST", "/health") in a.paths()
     assert fcall(port)[:2] == (200, b"from secondary")
 
@@ -1344,8 +1346,9 @@ def test_forward_ps1_does_not_return_while_the_probe_fails(ups, tmp_path):
 def test_forward_ps1_streams_chunks_as_they_arrive(ups, tmp_path):
     import http.client
     a, b = ups("primary"), ups("secondary")
-    a.chunks, a.chunk_delay = [b"data: one\n\n", b"data: two\n\n"], 1.0
     _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    fcall(port)   # warm: the first request on a fresh PowerShell compiles the handler (slow on a busy machine)
+    a.chunks, a.chunk_delay = [b"data: one\n\n", b"data: two\n\n"], 1.0
     c = http.client.HTTPConnection("localhost", port, timeout=10)
     t = time.time()
     c.request("POST", "/v1/messages", body=b"{}")
