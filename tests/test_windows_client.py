@@ -663,7 +663,7 @@ def forwarder_args(win, delay=0):
 
 
 def forwarder_gone(port):
-    for _ in range(80):   # it checks every 0.5 s whether its port file or its parent is gone
+    for _ in range(80):   # it checks every 0.5 s whether its lease or its parent is gone
         if refused(port):
             return True
         time.sleep(0.1)

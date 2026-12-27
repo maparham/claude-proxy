@@ -485,13 +485,13 @@ try {
   $parentStart = (Get-Process -Id $parentId).StartTime
 } catch { }
 
-$touched = [Diagnostics.Stopwatch]::StartNew()
+$touched = [DateTime]::Now
 while ($true) {
   Start-Sleep -Milliseconds 500
   if (-not (Test-Path -LiteralPath $Lease)) { break }   # gclaude.cmd ended the session, or gave up on this start
-  if ($touched.Elapsed.TotalMinutes -ge 10) {   # alive: spared by gclaude.cmd's sweep of day-old leftovers
-    try { [IO.File]::SetLastWriteTime($Lease, [DateTime]::Now) } catch { }
-    $touched.Reset(); $touched.Start()
+  if (([DateTime]::Now - $touched).TotalMinutes -ge 10) {   # alive: spared by gclaude.cmd's sweep of leftovers
+    $touched = [DateTime]::Now   # by the clock, so the first look after a computer's sleep touches it
+    try { [IO.File]::SetLastWriteTime($Lease, $touched) } catch { }
   }
   if ($parentId) {
     $p = Get-Process -Id $parentId -ErrorAction SilentlyContinue
