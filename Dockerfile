@@ -5,7 +5,7 @@ COPY src ./src
 RUN pip install --no-cache-dir .
 # The client /install serves (client_dist.py); CLIENT_VERSION is `git describe`, gclaude's version.
 COPY install.sh install.ps1 ./client/
-COPY scripts/claude-gateway scripts/statusline.sh scripts/gclaude-sync.py ./client/scripts/
+COPY scripts/claude-gateway scripts/statusline.sh scripts/gclaude-sync.py scripts/gclaude-forward.py ./client/scripts/
 COPY scripts/windows ./client/scripts/windows
 COPY examples/opencode ./client/examples/opencode
 ARG CLIENT_VERSION=""

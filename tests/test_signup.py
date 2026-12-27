@@ -667,7 +667,7 @@ async def test_the_gateway_serves_the_client_itself(env, monkeypatch):
         names = t.getnames()
         assert t.getmember("claude-proxy/scripts/claude-gateway").mode == 0o755
         assert t.extractfile("claude-proxy/scripts/claude-gateway").read() == (ROOT / "scripts/claude-gateway").read_bytes()
-    for f in ("scripts/statusline.sh", "scripts/gclaude-sync.py", "scripts/VERSION", "examples/opencode/muse.md"):
+    for f in ("scripts/statusline.sh", "scripts/gclaude-sync.py", "scripts/gclaude-forward.py", "scripts/VERSION", "examples/opencode/muse.md"):
         assert f"claude-proxy/{f}" in names
     with zipfile.ZipFile(io.BytesIO(zp.content)) as z:
         assert "claude-proxy/scripts/windows/claude-gateway.ps1" in z.namelist()

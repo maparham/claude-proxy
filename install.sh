@@ -7,7 +7,7 @@
 # A gateway serves this file and the archive it unpacks itself (/client/install.sh, /client/claude-gateway.tar.gz:
 # client_dist.py), so its /install works whether or not the repository is public.
 #
-# It puts claude-gateway and the files it installs from (statusline.sh, gclaude-sync.py, examples/opencode) in
+# It puts claude-gateway and the files it installs from (statusline.sh, gclaude-sync.py, gclaude-forward.py, examples/opencode) in
 # ~/.local/share/claude-gateway, replacing an earlier copy, and links ~/.local/bin/claude-gateway to it. Anything
 # after `--` then runs as `claude-gateway ...`. Needs curl, tar and python3, and a Claude Code that runs (not for
 # `on --opencode`).
@@ -72,9 +72,9 @@ curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 20 "$tarball" | 
 # Build the new copy beside the old one, then swap, so a failed download never leaves half an install.
 rm -rf "$share.new"
 mkdir -p "$share.new/scripts" "$share.new/examples" "$bin"
-cp "$tmp/scripts/claude-gateway" "$tmp/scripts/statusline.sh" "$tmp/scripts/gclaude-sync.py" "$tmp/scripts/VERSION" "$share.new/scripts/"
+cp "$tmp/scripts/claude-gateway" "$tmp/scripts/statusline.sh" "$tmp/scripts/gclaude-sync.py" "$tmp/scripts/gclaude-forward.py" "$tmp/scripts/VERSION" "$share.new/scripts/"
 cp -R "$tmp/examples/opencode" "$share.new/examples/"
-chmod 755 "$share.new/scripts/claude-gateway" "$share.new/scripts/statusline.sh" "$share.new/scripts/gclaude-sync.py"
+chmod 755 "$share.new/scripts/claude-gateway" "$share.new/scripts/statusline.sh" "$share.new/scripts/gclaude-sync.py" "$share.new/scripts/gclaude-forward.py"
 rm -rf "$share"
 mv "$share.new" "$share"
 ln -sfn "$share/scripts/claude-gateway" "$link"

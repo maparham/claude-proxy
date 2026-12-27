@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PREFIX = "claude-proxy"   # the archives' top directory, as GitHub's: the installers strip or skip it
-FILES = ("scripts/claude-gateway", "scripts/statusline.sh", "scripts/gclaude-sync.py")   # + VERSION, windows/, opencode/
+FILES = ("scripts/claude-gateway", "scripts/statusline.sh", "scripts/gclaude-sync.py", "scripts/gclaude-forward.py")   # + VERSION, windows/, opencode/
 
 
 @dataclass(frozen=True)

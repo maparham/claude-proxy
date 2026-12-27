@@ -67,7 +67,7 @@ function Get-Version {   # MAJOR.MINOR.N, as version() in scripts/claude-gateway
   if ($v -notmatch '^v\d') {   # a checkout: scripts/client-version.sh's count, without sh (the same CLIENT_PATHS)
     try {
       $root = Join-Path $PSScriptRoot '..\..'
-      $paths = 'install.sh install.ps1 scripts/claude-gateway scripts/statusline.sh scripts/gclaude-sync.py scripts/windows examples/opencode' -split ' '
+      $paths = 'install.sh install.ps1 scripts/claude-gateway scripts/statusline.sh scripts/gclaude-sync.py scripts/gclaude-forward.py scripts/windows examples/opencode' -split ' '
       $tag = [string](& git -C $root describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null)
       $n = [string](& git -C $root rev-list --count "$tag..HEAD" -- @paths 2>$null)
       $v = if (-not $tag -or -not $n) { '' } elseif ($n -eq '0') { $tag } else { "$tag-$n-g$([string](& git -C $root log -1 --format=%h HEAD -- @paths 2>$null))" }

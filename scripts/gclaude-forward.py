@@ -215,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
                     conn.sock.sendall(body[i:i + CHUNK])
             except OSError:   # stalled (timeout) or broken before the body was fully sent
                 raise Replayable()
-            conn.sock.settimeout(header_timeout)
+            sock = conn.sock   # getresponse() drops conn.sock when the reply closes the connection; resp still reads it
+            sock.settimeout(header_timeout)
             try:
                 resp = conn.getresponse()
             except socket.timeout:
@@ -225,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             if resp.status in CLOUDFLARE_ORIGIN_DOWN or (
                     resp.status == 502 and "cloudflare" in (resp.getheader("Server") or "").lower()):
                 raise Replayable()
-            conn.sock.settimeout(300)
+            sock.settimeout(300)
             return conn, resp
         except BaseException:
             conn.close()

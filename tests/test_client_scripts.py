@@ -1,10 +1,12 @@
 """The client-side scripts, run as subprocesses against a stub gateway (spec 4, 5, tests 14-16)."""
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1277,15 +1279,25 @@ def test_gclaude_rerun_tightens_a_readable_settings_file(stub, home):
 
 # ---------- claude-gateway --gclaude: /usage and per-command links ----------
 
-def run_gclaude(home, launcher, *args):
+FAKE_CLAUDE = """#!/bin/sh
+echo "claude started $*"
+# GCLAUDE_TEST_FETCH=1: one request to the URL its --settings names, as Claude Code's first request would make.
+if [ "${GCLAUDE_TEST_FETCH:-}" = 1 ] && [ "$1" = --settings ]; then
+  u=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["env"]["ANTHROPIC_BASE_URL"])' "$2")
+  curl -s --max-time 20 "$u/v1/models"; echo
+fi
+"""
+
+
+def run_gclaude(home, launcher, *args, env=None):
     fake = home / "fakebin"
     fake.mkdir(exist_ok=True)
-    (fake / "claude").write_text('#!/bin/sh\necho "claude started $*"\n')
+    (fake / "claude").write_text(FAKE_CLAUDE)
     (fake / "claude-gateway").write_text(f'#!/bin/sh\nexec bash {GATEWAY} "$@"\n')   # this checkout's, not the machine's
     for f in ("claude", "claude-gateway"):
         (fake / f).chmod(0o755)
     return run([str(launcher), *args], {"PATH": f"{fake}:{os.environ['PATH']}", "HOME": str(home),
-                                        "TMPDIR": str(home / "tmp"), "CLAUDE_GATEWAY_OPEN": ""})   # no browser
+                                        "TMPDIR": str(home / "tmp"), "CLAUDE_GATEWAY_OPEN": "", **(env or {})})   # no browser
 
 
 def test_gclaude_gets_a_usage_command_that_plain_claude_never_sees(stub, home):
@@ -1426,30 +1438,104 @@ def test_gclaude_ignores_a_models_reply_it_cannot_trust(stub, home, lines):
 RELAY = "https://relay.example.com"
 
 
-def test_gclaude_starts_on_the_relay_the_dashboard_names_when_the_gateway_does_not_answer(stub, home):
-    """The dashboard names a relay; gclaude keeps it in a settings file and passes that with --settings (which outranks
-    settings.json) only when the gateway's /health fails. A dashboard that stops naming it removes it."""
+FORWARD_URL = re.compile(r'^claude started --settings \{"env": \{"ANTHROPIC_BASE_URL": "http://127\.0\.0\.1:\d+"\}\} ')
+
+
+def forwarders(home):
+    """The gclaude-forward.py processes started for this test's home."""
+    r = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True)
+    return [l for l in r.stdout.splitlines() if "gclaude-forward" in l and str(home) in l]
+
+
+def no_forwarder_left(home):
+    for _ in range(60):   # it checks the session's PID every 2 s
+        if not forwarders(home):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def record_forwarder_args(home):
+    """Wraps the installed forwarder so each start appends its arguments to a file; returns that file."""
+    fwd = home / ".config" / "claude-gateway" / "gclaude-forward.py"
+    real = home / "real-forward.py"
+    shutil.move(fwd, real)
+    log = home / "forward-args"
+    fwd.write_text(f"import os, sys\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                   f"os.execv(sys.executable, [sys.executable, {str(real)!r}, *sys.argv[1:]])\n")
+    return log
+
+
+def test_gclaude_goes_through_the_forwarder_when_a_relay_is_known(stub, home):
+    """The dashboard names a relay; gclaude keeps it in a settings file and, while it is known, starts Claude Code on
+    a per-session gclaude-forward.py (a 127.0.0.1 URL in --settings, which outranks settings.json) that passes each
+    request to the gateway or the relay, whichever answers. It starts on the relay when the gateway's /health fails.
+    A dashboard that stops naming it removes it."""
     assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
     gdir, _, launcher = gc_paths(home)
     relay = gdir / "fallback-settings.json"
+    assert (home / ".config" / "claude-gateway" / "gclaude-forward.py").read_bytes() == \
+        (ROOT / "scripts" / "gclaude-forward.py").read_bytes()
+    args = record_forwarder_args(home)
     stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"
     r = run_gclaude(home, launcher, "-p", "hi")   # the gateway answers: as before; the relay is kept for next time
     assert r.returncode == 0 and r.stdout.strip() == "claude started -p hi" and r.stderr == "", r.stderr
     assert json.loads(relay.read_text()) == {"env": {"ANTHROPIC_BASE_URL": RELAY}}
     assert not any(p == "/health" for p, _ in stub.requests)   # no relay yet, so nothing to check
-    r = run_gclaude(home, launcher, "-p", "hi")
-    assert r.stdout.strip() == "claude started -p hi" and r.stderr == "" and any(p == "/health" for p, _ in stub.requests)
+    r = run_gclaude(home, launcher, "-p", "hi", env={"GCLAUDE_TEST_FETCH": "1"})
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    first, reply = r.stdout.strip().split("\n")
+    assert FORWARD_URL.match(first) and first.endswith(" -p hi"), first
+    assert json.loads(reply) == stub.models   # the stub's answer, through the forwarder
     assert stub.health_upload == 65536   # an upload, which Cloudflare stalls from Iran where a small request passes
+    assert args.read_text().split("\n")[0].split()[:6] == ["--primary", stub.url, "--secondary", RELAY, "--start", "primary"]
+    assert f"--log {gdir}/gclaude-forward.log" in args.read_text()
+    assert no_forwarder_left(home)   # it ends with the session
     stub.health = 502
     r = run_gclaude(home, launcher, "-p", "hi")
-    assert r.returncode == 0 and r.stdout.strip() == f"claude started --settings {relay} -p hi", r.stderr
-    assert r.stderr == ""   # silently: the relay is the user's business only when it fails too
+    assert r.returncode == 0 and FORWARD_URL.match(r.stdout.strip()) and r.stderr == "", r.stdout + r.stderr
+    assert "--start secondary" in args.read_text().split("\n")[1]
     r = run_gclaude(home, launcher, "--settings", "mine.json")   # the user's own settings: left alone
     assert r.stdout.strip() == "claude started --settings mine.json"
-    assert not list((home / "tmp").glob("gclaude-probe.*"))
+    assert not list((home / "tmp").glob("gclaude-*"))   # no probe or port file left behind
+    assert no_forwarder_left(home)
     stub.default_models = ""
     r = run_gclaude(home, launcher, "-p", "hi")
     assert r.stdout.strip() == "claude started -p hi" and not relay.exists()
+
+
+def test_gclaude_without_a_relay_starts_no_forwarder(stub, home):
+    assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
+    _, _, launcher = gc_paths(home)
+    args = record_forwarder_args(home)
+    stub.health = 502
+    r = run_gclaude(home, launcher, "-p", "hi")
+    assert r.returncode == 0 and r.stdout.strip() == "claude started -p hi" and r.stderr == "", r.stderr
+    assert not args.exists()
+
+
+def test_gclaude_falls_back_to_the_start_probe_when_the_forwarder_cannot_start(stub, home):
+    """Without a forwarder gclaude does what it did before it had one: the relay's settings file when /health fails."""
+    stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"
+    assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
+    gdir, _, launcher = gc_paths(home)
+    (home / ".config" / "claude-gateway" / "gclaude-forward.py").write_text("exit 1\n")
+    stub.health = 502
+    r = run_gclaude(home, launcher, "-p", "hi")
+    assert r.returncode == 0 and r.stdout.strip() == f"claude started --settings {gdir / 'fallback-settings.json'} -p hi"
+    assert r.stderr == ""
+    stub.health = 200
+    r = run_gclaude(home, launcher, "-p", "hi")
+    assert r.stdout.strip() == "claude started -p hi" and r.stderr == ""
+    assert not list((home / "tmp").glob("gclaude-*"))
+
+
+def test_gclaude_off_removes_the_forwarder_copy(stub, home):
+    assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
+    fwd = home / ".config" / "claude-gateway" / "gclaude-forward.py"
+    assert fwd.exists()
+    assert cg(home, "off", "--gclaude").returncode == 0
+    assert not fwd.exists()
 
 
 def test_gclaude_url_points_one_start_at_another_gateway_url(stub, home):
@@ -1468,7 +1554,7 @@ def test_gclaude_url_points_one_start_at_another_gateway_url(stub, home):
         assert "--url" not in r.stdout
     assert "-p hi" in r.stdout
     r = run_gclaude(home, launcher, "-p", "--", "--url", "x")   # after --, it is Claude Code's (a prompt here)
-    assert r.stdout.strip() == f"claude started --settings {gdir / 'fallback-settings.json'} -p -- --url x", r.stderr
+    assert FORWARD_URL.match(r.stdout.strip()) and r.stdout.strip().endswith(" -p -- --url x"), r.stdout + r.stderr
     for bad in (["--url"], ["--url", "ftp://x"], ["--url", "https://a.com/\"x"]):
         r = run_gclaude(home, launcher, *bad)
         assert r.returncode == 2 and "claude started" not in r.stdout and "--url" in r.stderr, (bad, r.stdout)
@@ -1483,7 +1569,7 @@ def test_gclaude_knows_the_relay_from_the_install_so_its_first_start_can_use_it(
     assert json.loads((gdir / "fallback-settings.json").read_text()) == {"env": {"ANTHROPIC_BASE_URL": RELAY}}
     stub.health = 502
     r = run_gclaude(home, launcher, "-p", "hi")
-    assert r.stdout.strip() == f"claude started --settings {gdir / 'fallback-settings.json'} -p hi", r.stderr
+    assert FORWARD_URL.match(r.stdout.strip()) and r.stdout.strip().endswith(" -p hi"), r.stdout + r.stderr
 
 
 @pytest.mark.parametrize("line", [f"GATEWAY_FALLBACK_URL={RELAY}/x\n", "GATEWAY_FALLBACK_URL=http://relay.example.com\n",

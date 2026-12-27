@@ -37,6 +37,7 @@ class Upstream:
         self.chunk_delay = 0.0
         self.truncate = False       # promise Content-Length 100, send 10 bytes, close
         self.delay = 0.0            # seconds before answering
+        self.close_after = False    # answer with `Connection: close`, as an HTTP/1.0 server or an error reply does
         self.requests = []
         self.upload_sizes = []
         self.server = None
@@ -92,6 +93,9 @@ class Upstream:
                     self.close_connection = True
                     return
                 body = ("from " + up.name).encode()
+                if up.close_after:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.send_header("Content-Type", "text/plain")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -354,6 +358,14 @@ def test_a_truncated_response_reaches_the_client_as_a_dropped_connection(upstrea
     with pytest.raises(http.client.IncompleteRead):
         r.read()
     assert time.time() - t < 2 and b.requests == []
+
+
+def test_passes_on_a_reply_that_closes_the_upstream_connection(upstream, tmp_path):
+    """http.client drops conn.sock once such a reply's headers are read; the forwarder must still pass it on."""
+    a, b = upstream("primary"), upstream("secondary")
+    a.close_after = True
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    assert call(port)[:2] == (200, b"from primary")
 
 
 def test_ssl_context_falls_back_to_the_system_bundle(tmp_path, monkeypatch):
