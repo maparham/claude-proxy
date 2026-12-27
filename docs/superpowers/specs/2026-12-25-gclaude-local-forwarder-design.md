@@ -47,3 +47,18 @@ without a restart.
 Exact timeouts (header timeout must allow slow first tokens — measure), keep-alive pooling to upstreams,
 test layout (extend `tests/test_client_scripts.py` / `tests/test_windows_client.py`; a fake two-upstream test
 where one dies mid-session), and verifying on the Windows VM (`docs/windows-test-vm.md`).
+
+## Amendments after the final review (2026-12-27)
+- **Proxy.** Claude Code sends the forwarder's `http://127.0.0.1`/`localhost` URL through `HTTP_PROXY`, so the
+  launchers add `127.0.0.1,localhost` to `NO_PROXY` (user's entries kept) when the forwarder is used. The forwarders
+  themselves go through the proxy Claude Code would use for an https URL (`https_proxy`/`HTTPS_PROXY`, else
+  `http_proxy`/`HTTP_PROXY`, as Claude Code 2.1.355 does), by CONNECT, honouring `NO_PROXY`; a refused CONNECT is a
+  connect failure (replayable).
+- **Small stalled uploads.** "Sent" means acknowledged: after writing the body the forwarder waits for the send queue
+  to drain (SO_NWRITE on macOS, SIOCOUTQ on Linux, SIO_TCP_INFO on Windows) and replays when it makes no progress
+  for 5 s; where it can't read the queue it behaves as before.
+- **504 / drop.** Still never replayed, but a 504, a drop after the body, or an upstream breaking off a reply makes
+  the other upstream current, so Claude Code's retry goes there. The client going away changes nothing.
+- **Windows start.** `gclaude.cmd` starts the forwarder before the dashboard and `/health` requests, so PowerShell's
+  start overlaps them; a failed `/health` leaves `PORTFILE.secondary`, read before the first request. A failed start
+  (or a script PowerShell won't run) leaves `PORTFILE.fail`, which ends the 5 s wait at once.

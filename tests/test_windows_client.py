@@ -327,6 +327,7 @@ def fake_claude(win, tmp_path):
     d.mkdir()
     (d / "saw.ps1").write_text("if ($args -contains '--version') { '2.1.0 (Claude Code)'; exit 0 }   # install.ps1's check\n"
                                "[IO.File]::WriteAllText($env:GW_OUT, $env:CLAUDE_CONFIG_DIR + '|' + ($args -join ' '))\n"
+                               "if ($env:GW_NOPROXY) { [IO.File]::WriteAllText($env:GW_NOPROXY, [string]$env:NO_PROXY) }\n"
                                "if ($env:GW_SIGNOUT) { [IO.File]::WriteAllText((Join-Path $env:CLAUDE_CONFIG_DIR 'signed-out'), $env:GW_SIGNOUT) }\n"
                                # GW_FETCH: one request to the URL its --settings JSON names, as Claude Code's first would make
                                "if ($env:GW_FETCH -and $args[0] -eq '--settings' -and $args[1].StartsWith('{')) {\n"
@@ -692,14 +693,17 @@ def test_gclaude_goes_through_the_forwarder_when_a_relay_is_known(gclaude, insta
     assert json.loads(fetched.read_text(encoding="utf-8")) == {"data": [], "has_more": False}   # the stub, through it
     assert [b for p, _, b in stub.requests if p == "/health"][-1] == {"size": 65536}
     first = args.read_text().splitlines()[0].split()
-    assert first[:6] == ["-Primary", stub.url, "-Secondary", str(relay), "-Start", "primary"], first
+    assert first[:4] == ["-Primary", stub.url, "-Secondary", str(relay)] and "-Start" not in first, first
     assert f"-Log {win.gdir}\\gclaude-forward.log" in args.read_text()
     assert forwarder_gone(int(m.group(1)))   # it ended with the session
     assert not list(win.gdir.glob("gclaude-forward-*"))   # its port file and lease too
-    stub.health = 502
-    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    stub.health = 502   # started before the /health check, it is told to start on the relay (PORTFILE.secondary)
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake, GW_FETCH=str(fetched))
     assert r.returncode == 0 and FORWARD_SAW.match(claude_saw(tmp_path).split("|", 1)[1]), r.out
-    assert "-Start secondary" in args.read_text().splitlines()[1]
+    log = (win.gdir / "gclaude-forward.log").read_text().splitlines()
+    assert log[-1] == "gclaude-forward: now using " + stub.url.split("//")[1], log   # off the (unreachable) relay
+    assert forwarder_gone(int(FORWARD_SAW.match(claude_saw(tmp_path).split("|", 1)[1]).group(1)))
+    assert not list(win.gdir.glob("gclaude-forward-*"))
     r = win.run(["cmd.exe", "/d", "/c", "gclaude", "--settings", "mine.json"], **fake)
     assert claude_saw(tmp_path) == f"{win.gdir}|--settings mine.json", r.out   # the user's own: no forwarder
     assert len(args.read_text().splitlines()) == 2
@@ -718,8 +722,10 @@ def test_gclaude_falls_back_to_the_relay_file_when_the_forwarder_cannot_start(gc
     (win.config / "gclaude-forward.ps1").write_text("exit 1\n")
     fake = fake_claude(win, tmp_path)
     stub.health = 502
+    t = time.time()
     r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
     assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|--settings {relay} -p hi", r.out
+    assert time.time() - t < 5   # its PORTFILE.fail ended the wait: not the whole 5 s
     assert "relay" not in r.out, r.out   # silently
     stub.health = 200
     r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
@@ -762,6 +768,43 @@ def test_gclaude_leaves_no_forwarder_behind_when_it_starts_too_late(gclaude, ins
                         "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | ForEach-Object CommandLine"],
                        capture_output=True, text=True, timeout=60)
     assert str(win.home) not in r.stdout, r.stdout
+
+
+@on_windows
+def test_gclaude_keeps_claude_code_off_the_proxy_for_its_forwarder(gclaude, installed, stub, tmp_path):
+    """Claude Code sends http://localhost:<port> through HTTP_PROXY like any URL: with the forwarder, gclaude adds
+    localhost and 127.0.0.1 to NO_PROXY, keeping the user's own entries."""
+    win = installed
+    stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0
+    fake = fake_claude(win, tmp_path)
+    saw = tmp_path / "no-proxy.txt"
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake, GW_NOPROXY=str(saw), NO_PROXY=None)
+    assert r.returncode == 0 and saw.read_text() == "localhost,127.0.0.1", r.out
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake, GW_NOPROXY=str(saw), NO_PROXY="example.com")
+    assert r.returncode == 0 and saw.read_text() == "example.com,localhost,127.0.0.1", r.out
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "--settings", "mine.json"], **fake, GW_NOPROXY=str(saw), NO_PROXY="example.com")
+    assert r.returncode == 0 and saw.read_text() == "example.com", r.out   # no forwarder: left alone
+
+
+@on_windows
+def test_gclaude_sweeps_forwarder_files_a_closed_window_left_behind(gclaude, installed, stub, tmp_path):
+    """A console window closed mid-session never reaches :fwdstop. Files two or more days old go; a running
+    forwarder's lease (touched every 10 minutes) and the log stay."""
+    win = installed
+    stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0
+    old = [win.gdir / n for n in ("gclaude-forward-1.port.lease", "gclaude-forward-1.port.secondary", "gclaude-forward-2.port.fail")]
+    fresh = win.gdir / "gclaude-forward-3.port.lease"
+    log = win.gdir / "gclaude-forward.log"
+    for f in (*old, fresh, log):
+        f.write_text("")
+    for f in (*old, log):
+        os.utime(f, (time.time() - 3 * 86400, time.time() - 3 * 86400))
+    fake = fake_claude(win, tmp_path)
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    assert r.returncode == 0, r.out
+    assert not any(f.exists() for f in old) and fresh.exists() and log.exists()
 
 
 @on_windows
