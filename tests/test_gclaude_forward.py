@@ -134,8 +134,13 @@ class Upstream:
 _procs = []
 
 
+PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy")
+
+
 @pytest.fixture(autouse=True)
-def cleanup(tmp_path):
+def cleanup(tmp_path, monkeypatch):
+    for name in PROXY_VARS:   # the forwarder honours them; each test sets its own
+        monkeypatch.delenv(name, raising=False)
     ups = []
     yield ups
     for p in _procs:
@@ -287,12 +292,15 @@ def test_both_down_gives_a_502_naming_both_hosts(upstream, tmp_path):
         "type": "api_error", "message": "gclaude: neither %s nor %s answers" % (a.netloc, b.netloc)}}
 
 
-def test_replies_504_when_no_headers_come_and_does_not_switch(upstream, tmp_path):
+def test_replies_504_when_no_headers_come_and_moves_the_next_request(upstream, tmp_path):
+    """Not replayed (the gateway may be running it), but Claude Code's retry goes to the other upstream."""
     a, b = upstream("primary"), upstream("secondary")
     a.delay = 3
     _, port = start_forwarder(a, b, tmp=tmp_path, extra=["--header-timeout", "1"])
     assert call(port, "POST", "/v1/messages", b"{}")[0] == 504
     assert b.requests == []
+    assert call(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from secondary")
+    assert len(a.requests) == 1
 
 
 def test_exits_when_the_watched_pid_is_gone(upstream, tmp_path):
@@ -331,14 +339,6 @@ def test_binds_loopback_only(upstream, tmp_path):
     assert call(port)[:2] == (200, b"from primary")
 
 
-def test_ignores_proxy_environment(upstream, tmp_path, monkeypatch):
-    a, b = upstream("primary"), upstream("secondary")
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
-    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
-    _, port = start_forwarder(a, b, tmp=tmp_path)
-    assert call(port)[:2] == (200, b"from primary")
-
-
 def test_logs_only_the_switch(upstream, tmp_path):
     a, b = upstream("primary", refuse=True), upstream("secondary")
     log = tmp_path / "fwd.log"
@@ -358,6 +358,7 @@ def test_a_truncated_response_reaches_the_client_as_a_dropped_connection(upstrea
     with pytest.raises(http.client.IncompleteRead):
         r.read()
     assert time.time() - t < 2 and b.requests == []
+    assert call(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from secondary")   # the retry: the other one
 
 
 def test_passes_on_a_reply_that_closes_the_upstream_connection(upstream, tmp_path):
@@ -385,3 +386,211 @@ def test_ssl_context_falls_back_to_the_system_bundle(tmp_path, monkeypatch):
     assert ssl.create_default_context().cert_store_stats()["x509_ca"] == 0   # the premise: nothing by default
     ctx = mod.build_ssl_context()
     assert ctx.cert_store_stats()["x509_ca"] > 0 and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+
+
+class FakeUrl:
+    def __init__(self, url):
+        self.url = url
+
+
+# Less than the stalled peer's kernel takes plus the sender's send buffer, so sendall() returns, but more than the
+# peer takes (some 300 KB on macOS, whose loopback grows the buffer it is given; a few KB on Linux, where it holds).
+SMALL_STALL = 450 * 1024
+
+
+def test_fails_over_when_a_small_upload_stalls(upstream, tmp_path):
+    """A body that fits in the kernel's send buffer leaves sendall() at once: the forwarder waits for the peer to
+    acknowledge it all (unacknowledged bytes: the gateway cannot have the whole body) and replays when that stops."""
+    a, b = upstream("primary", stall_upload=True), upstream("secondary")
+    _, port = start_forwarder(a, b, tmp=tmp_path, extra=["--header-timeout", "10"])
+    t = time.time()
+    status, data, _ = call(port, "POST", "/v1/messages", os.urandom(SMALL_STALL))
+    assert (status, data) == (200, b"from secondary") and time.time() - t < 5
+    assert len(a.requests) == 1
+
+
+def drop_after_body_server():
+    """Reads a request's headers and body, then closes without a status line: the gateway may have run it."""
+    import re
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    seen = []
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += c.recv(65536)
+            head, rest = data.split(b"\r\n\r\n", 1)
+            n = int(re.search(rb"(?i)content-length: *(\d+)", head).group(1))
+            while len(rest) < n:
+                rest += c.recv(65536)
+            seen.append(head.split(b" ")[1])
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.getsockname()[1], seen
+
+
+def test_a_drop_after_the_body_is_not_replayed_but_moves_the_next_request(upstream, tmp_path):
+    srv, url, seen = drop_after_body_server()
+    b = upstream("secondary")
+    try:
+        _, port = start_forwarder(FakeUrl(url), b, tmp=tmp_path)
+        status, data, _ = call(port, "POST", "/v1/messages", b"{}")
+        assert status == 502 and json.loads(data)["error"]["message"] == "gclaude: %s closed the connection" % url[7:]
+        assert b.requests == []
+        assert call(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from secondary")
+        assert seen == [b"/v1/messages"]
+    finally:
+        srv.close()
+
+
+def test_a_client_that_goes_away_mid_stream_does_not_move_the_next_request(upstream, tmp_path):
+    """The user pressed Esc: Claude Code closed its connection. The upstream is fine, so it stays current."""
+    a, b = upstream("primary"), upstream("secondary")
+    a.chunks, a.chunk_delay = [b"data: %d\n\n" % i for i in range(4)], 0.5
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request("POST", "/v1/messages", body=b"{}")
+    assert c.getresponse().read1(65536) == b"data: 0\n\n"
+    c.sock.shutdown(socket.SHUT_RDWR)
+    c.close()
+    time.sleep(2.2)   # the forwarder has tried to pass on the rest by now
+    a.chunks = None
+    assert call(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from primary")
+    assert b.requests == []
+
+
+class ConnectProxy:
+    """A fake HTTPS proxy: answers CONNECT host:port (recording it and its Proxy-Authorization), then pipes the bytes
+    both ways. Refuses (403) a CONNECT to a port in `refuse`."""
+
+    def __init__(self, refuse=()):
+        self.connects, self.auth, self.refuse = [], [], set(refuse)
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(c,), daemon=True).start()
+
+    def handle(self, c):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            piece = c.recv(4096)
+            if not piece:
+                return c.close()
+            data += piece
+        head, rest = data.split(b"\r\n\r\n", 1)
+        lines = head.decode("latin-1").split("\r\n")
+        method, target = lines[0].split(" ")[:2]
+        headers = dict((k.lower(), v) for k, v in (l.split(": ", 1) for l in lines[1:] if ": " in l))
+        self.connects.append(target)
+        self.auth.append(headers.get("proxy-authorization"))
+        host, port = target.rsplit(":", 1)
+        try:
+            if method != "CONNECT" or int(port) in self.refuse:
+                raise OSError("refused")
+            u = socket.create_connection((host, int(port)), timeout=5)
+        except OSError:
+            c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            return c.close()
+        u.settimeout(None)
+        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        if rest:
+            u.sendall(rest)
+
+        def pipe(src, dst):
+            try:
+                while True:
+                    piece = src.recv(65536)
+                    if not piece:
+                        break
+                    dst.sendall(piece)
+            except OSError:
+                pass
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        threading.Thread(target=pipe, args=(u, c), daemon=True).start()
+        pipe(c, u)
+
+    def close(self):
+        self.srv.close()
+
+
+@pytest.fixture
+def no_proxy_env(monkeypatch):   # cleanup has removed every proxy variable already
+    return monkeypatch
+
+
+def test_goes_through_the_https_proxy_claude_code_would_use(upstream, tmp_path, no_proxy_env):
+    a, b = upstream("primary"), upstream("secondary")
+    proxy = ConnectProxy()
+    try:
+        no_proxy_env.setenv("HTTPS_PROXY", "http://me:p%%40ss@127.0.0.1:%d" % proxy.port)
+        _, port = start_forwarder(a, b, tmp=tmp_path)
+        assert call(port, "POST", "/v1/messages", b"hello", {"x-api-key": "sk-secret"})[:2] == (200, b"from primary")
+        assert proxy.connects == [a.netloc] and proxy.auth == ["Basic bWU6cEBzcw=="]   # me:p@ss
+        assert a.requests[0][3]["x-api-key"] == "sk-secret" and "proxy-authorization" not in a.requests[0][3]
+    finally:
+        proxy.close()
+
+
+def test_falls_back_to_http_proxy_as_claude_code_does(upstream, tmp_path, no_proxy_env):
+    """Claude Code (2.1.355) sends an https:// request through HTTP_PROXY when no HTTPS_PROXY is set."""
+    a, b = upstream("primary"), upstream("secondary")
+    proxy = ConnectProxy()
+    try:
+        no_proxy_env.setenv("HTTP_PROXY", "http://127.0.0.1:%d" % proxy.port)
+        _, port = start_forwarder(a, b, tmp=tmp_path)
+        assert call(port)[:2] == (200, b"from primary")
+        assert proxy.connects == [a.netloc] and proxy.auth == [None]
+    finally:
+        proxy.close()
+
+
+def test_no_proxy_names_hosts_that_go_direct(upstream, tmp_path, no_proxy_env):
+    a, b = upstream("primary"), upstream("secondary")
+    no_proxy_env.setenv("HTTPS_PROXY", "http://127.0.0.1:%d" % free_port())   # nothing there
+    no_proxy_env.setenv("NO_PROXY", "example.com,127.0.0.1")
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    assert call(port)[:2] == (200, b"from primary")
+
+
+def test_a_refused_connect_counts_as_a_connect_failure(upstream, tmp_path, no_proxy_env):
+    a, b = upstream("primary"), upstream("secondary")
+    proxy = ConnectProxy(refuse={a.port})
+    try:
+        no_proxy_env.setenv("HTTPS_PROXY", "http://127.0.0.1:%d" % proxy.port)
+        _, port = start_forwarder(a, b, tmp=tmp_path)
+        assert call(port, "POST", "/v1/messages", b"x")[:2] == (200, b"from secondary")
+        assert proxy.connects == [a.netloc, b.netloc] and a.requests == []
+    finally:
+        proxy.close()
+
+
+def test_the_recovery_probe_goes_through_the_proxy(upstream, tmp_path, no_proxy_env):
+    a, b = upstream("primary"), upstream("secondary")
+    proxy = ConnectProxy()
+    try:
+        no_proxy_env.setenv("HTTPS_PROXY", "http://127.0.0.1:%d" % proxy.port)
+        _, port = start_forwarder(a, b, start="secondary", probe_interval=1, tmp=tmp_path)
+        time.sleep(2.5)
+        assert ("POST", "/health") in a.paths() and a.netloc in proxy.connects
+        assert call(port)[:2] == (200, b"from primary")
+    finally:
+        proxy.close()
