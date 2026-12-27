@@ -1,7 +1,8 @@
 # gclaude-forward.ps1: gclaude's per-session local forwarder on Windows, the form of scripts/gclaude-forward.py there.
 #
 #   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File gclaude-forward.ps1 -Primary URL
-#              -Secondary URL|SETTINGS-FILE -Start primary|secondary -PortFile PATH [-ProbeInterval 30] [-Log PATH]
+#              -Secondary URL|SETTINGS-FILE -Start primary|secondary -PortFile PATH [-Lease PATH] [-ProbeInterval 30]
+#              [-Log PATH]
 #
 # Why: Claude Code reads ANTHROPIC_BASE_URL once, at start, so a session stays on the URL gclaude picked even when the
 # route that works changes (VPN toggled, a new network, Cloudflare blocked from Iran, the relay or its tunnel down).
@@ -9,8 +10,10 @@
 # upstream that works now: -Primary is the gateway, -Secondary the Iranian relay (a URL, or gclaude's
 # fallback-settings.json, whose env.ANTHROPIC_BASE_URL names it). It answers localhost only, on a free port, and
 # writes the port to -PortFile (a temp file, then a rename) once it listens. It exits within a few seconds after its
-# parent (the cmd.exe running gclaude.cmd) is gone, or after -PortFile is removed, which gclaude.cmd does when the
-# session ends (typed in a cmd window, gclaude runs in that window's own cmd.exe, which goes on). It removes -PortFile.
+# parent (the cmd.exe running gclaude.cmd) is gone, or after the -Lease file (without one, -PortFile) is removed:
+# gclaude.cmd creates the lease before starting it and removes it when the session ends or when it gave up waiting
+# for the port (typed in a cmd window, gclaude runs in that window's own cmd.exe, which goes on). A lease already
+# gone when it is ready to write the port: it exits without writing it. On exit it removes both files.
 #
 # What it does with a request (everything else is passed through as is: method, path, headers incl. x-api-key and
 # Authorization, status, body; only Host is rewritten to the upstream and hop-by-hop headers are dropped):
@@ -26,7 +29,7 @@
 #   <primary host> nor <secondary host> answers"}}.
 # - Streaming is not buffered: a body with no Content-Length (SSE) goes to Claude Code in the pieces it arrives in
 #   (re-chunked). A drop mid-stream, or a reply shorter than its Content-Length, is passed on as a dropped connection.
-# - Requests are served in parallel (main turn, title call, statusline) by 8 workers, one upstream connection each.
+# - Requests are served in parallel (main turn, title call, statusline) by 32 workers, one upstream connection each.
 #
 # Recovery: while the secondary is current, every -ProbeInterval seconds (default 30) it POSTs 64 KB of zeros to
 # <primary>/health (the same probe gclaude makes at start, 3 s timeouts); a 2xx-4xx answer makes the primary current.
@@ -42,6 +45,7 @@ param(
   [Parameter(Mandatory = $true)][string]$Secondary,
   [ValidateSet('primary', 'secondary')][string]$Start = 'primary',
   [Parameter(Mandatory = $true)][string]$PortFile,
+  [string]$Lease = '',
   [double]$ProbeInterval = 30,
   [string]$Log = '',
   [double]$ConnectTimeout = 5,
@@ -324,16 +328,18 @@ for ($try = 0; -not $listener -and $try -lt 5; $try++) {
 if (-not $listener) { throw 'gclaude-forward: no port to listen on' }
 $shared.Listener = $listener
 
+if (-not $Lease) { $Lease = $PortFile }   # without a lease, the port file is one
+if ($Lease -ne $PortFile -and -not (Test-Path -LiteralPath $Lease)) { $listener.Stop(); [Environment]::Exit(0) }   # gclaude.cmd gave up on it
 $tmp = "$PortFile.tmp"
 [IO.File]::WriteAllText($tmp, "$port`r`n")
 if (Test-Path -LiteralPath $PortFile) { Remove-Item -LiteralPath $PortFile -Force }
 [IO.File]::Move($tmp, $PortFile)
 
 $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
-$pool = [RunspaceFactory]::CreateRunspacePool(1, 9, $iss, $Host)
+$pool = [RunspaceFactory]::CreateRunspacePool(1, 33, $iss, $Host)
 $pool.Open()
 $running = New-Object Collections.ArrayList
-foreach ($script in (@($Worker) * 8) + @($ProbeLoop)) {
+foreach ($script in (@($Worker) * 32) + @($ProbeLoop)) {
   $ps = [PowerShell]::Create()
   $ps.RunspacePool = $pool
   [void]$ps.AddScript("param(`$shared)`n" + $Lib + "`n" + $script).AddArgument($shared)
@@ -351,13 +357,13 @@ try {
 
 while ($true) {
   Start-Sleep -Milliseconds 500
-  if (-not (Test-Path -LiteralPath $PortFile)) { break }   # gclaude.cmd ended the session
+  if (-not (Test-Path -LiteralPath $Lease)) { break }   # gclaude.cmd ended the session, or gave up on this start
   if ($parentId) {
     $p = Get-Process -Id $parentId -ErrorAction SilentlyContinue
     if (-not $p) { break }
     try { if ($parentStart -and $p.StartTime -ne $parentStart) { break } } catch { }   # its number, reused
   }
 }
-Remove-Item -LiteralPath $PortFile -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $PortFile, $Lease -Force -ErrorAction SilentlyContinue
 try { $listener.Stop() } catch { }
 [Environment]::Exit(0)

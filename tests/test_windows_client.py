@@ -650,13 +650,14 @@ def test_gclaude_knows_the_relay_from_the_install(gclaude, installed, stub, tmp_
 FORWARD_SAW = re.compile(r'^--settings \{"env": \{"ANTHROPIC_BASE_URL": "http://localhost:(\d+)"\}\} ')
 
 
-def forwarder_args(win):
-    """Wraps the installed forwarder so each start appends its arguments to a file; returns that file."""
+def forwarder_args(win, delay=0):
+    """Wraps the installed forwarder so each start appends its arguments to a file (and, with a delay, starts that
+    many seconds late); returns that file."""
     fwd = win.config / "gclaude-forward.ps1"
     real = win.home / "real-forward.ps1"
     shutil.move(fwd, real)
     log = win.home / "forward-args.txt"
-    fwd.write_text(f"[IO.File]::AppendAllText('{log}', ($args -join ' ') + \"`n\")\n& '{real}' @args\n")
+    fwd.write_text(f"[IO.File]::AppendAllText('{log}', ($args -join ' ') + \"`n\")\nStart-Sleep -Seconds {delay}\n& '{real}' @args\n")
     return log
 
 
@@ -694,7 +695,7 @@ def test_gclaude_goes_through_the_forwarder_when_a_relay_is_known(gclaude, insta
     assert first[:6] == ["-Primary", stub.url, "-Secondary", str(relay), "-Start", "primary"], first
     assert f"-Log {win.gdir}\\gclaude-forward.log" in args.read_text()
     assert forwarder_gone(int(m.group(1)))   # it ended with the session
-    assert not list(win.gdir.glob("gclaude-forward-*"))   # its port file too
+    assert not list(win.gdir.glob("gclaude-forward-*"))   # its port file and lease too
     stub.health = 502
     r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
     assert r.returncode == 0 and FORWARD_SAW.match(claude_saw(tmp_path).split("|", 1)[1]), r.out
@@ -724,6 +725,43 @@ def test_gclaude_falls_back_to_the_relay_file_when_the_forwarder_cannot_start(gc
     r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
     assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|-p hi", r.out
     assert not list(win.gdir.glob("gclaude-forward-*"))
+
+
+@on_windows
+def test_gclaude_waits_5_seconds_by_the_clock_for_a_slow_forwarder(gclaude, installed, stub, tmp_path):
+    """Windows PowerShell with an antivirus scan can take seconds to start: a forwarder ready after 3 s is still used."""
+    win = installed
+    stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0
+    forwarder_args(win, delay=3)
+    fake = fake_claude(win, tmp_path)
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    m = FORWARD_SAW.match(claude_saw(tmp_path).split("|", 1)[1])
+    assert r.returncode == 0 and m, r.out + claude_saw(tmp_path)
+    assert forwarder_gone(int(m.group(1))) and not list(win.gdir.glob("gclaude-forward-*"))
+
+
+@on_windows
+def test_gclaude_leaves_no_forwarder_behind_when_it_starts_too_late(gclaude, installed, stub, tmp_path):
+    """Past 5 s gclaude starts without it, and removes its lease, so a forwarder ready only then exits unused rather
+    than living on with a cmd window's own cmd.exe."""
+    win = installed
+    relay = win.gdir / "fallback-settings.json"
+    stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0
+    args = forwarder_args(win, delay=7)
+    fake = fake_claude(win, tmp_path)
+    stub.health = 502
+    t = time.time()
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|--settings {relay} -p hi", r.out
+    assert 4.5 < time.time() - t < 12 and args.exists()
+    time.sleep(max(0, t + 12 - time.time()))   # the forwarder got ready after 7 s, found no lease, and went
+    assert not list(win.gdir.glob("gclaude-forward-*"))
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                        "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | ForEach-Object CommandLine"],
+                       capture_output=True, text=True, timeout=60)
+    assert str(win.home) not in r.stdout, r.stdout
 
 
 @on_windows
@@ -1407,3 +1445,28 @@ def test_forward_ps1_exits_when_its_port_file_is_removed(ups, tmp_path):
     pf.unlink()
     proc.wait(timeout=6)
     assert refused(port)
+
+
+@on_powershell
+def test_forward_ps1_exits_when_its_lease_is_removed(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    lease = tmp_path / "port.lease"
+    lease.write_text("")
+    proc, port, pf = start_ps_forwarder(ups, tmp_path, a, b, extra=["-Lease", str(lease)])
+    assert fcall(port)[:2] == (200, b"from primary")
+    lease.unlink()
+    proc.wait(timeout=6)
+    assert refused(port) and not pf.exists()
+
+
+@on_powershell
+def test_forward_ps1_that_starts_after_gclaude_gave_up_exits_without_a_port(ups, tmp_path):
+    """gclaude.cmd stops waiting and removes the lease; a forwarder only then ready must not live on unused (its
+    parent, a cmd window's own cmd.exe, may go on for days)."""
+    a, b = ups("primary"), ups("secondary")
+    pf = tmp_path / "port"
+    proc = subprocess.Popen(fwd_command(a, b, pf, extra=["-Lease", str(tmp_path / "gone.lease")]),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ups.procs.append(proc)
+    assert proc.wait(timeout=20) == 0
+    assert not pf.exists() and not (tmp_path / "port.tmp").exists()
