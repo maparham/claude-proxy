@@ -750,8 +750,8 @@ if mode == "on":
                 "# On exit Claude Code prints \"Resume this session with:\" and then `claude --resume <id>`, ending one line below\n"
                 "# it; there is no setting for the name. gclaude waits for it and puts a g before that claude (ESC[@ inserts\n"
                 "# a column). It does this only where the hint is known to be exactly that line: run in a terminal with no\n"
-                "# arguments, or only -c/--continue or -r/--resume [id], which Claude Code leaves out of the hint (it repeats\n"
-                "# other flags), with the line narrower than the terminal. The hint appears when this folder's transcript\n"
+                "# arguments, or only -c/--continue or -r/--resume [id], which Claude Code leaves out of the hint (some other\n"
+                "# flags it repeats, some, such as --model, it does not), with the line narrower than the terminal. The hint appears when this folder's transcript\n"
                 "# exists, so a transcript written during the session marks it. Anything else runs claude as before.\n"
                 'hint=; [ -t 0 ] && [ -t 1 ] && case $# in 0) hint=1 ;; 1) case $1 in -c|--continue|-r|--resume) hint=1 ;; esac ;;\n'
                 '  2) case $1 in -r|--resume) case $2 in -*) ;; *) hint=1 ;; esac ;; esac ;; esac\n'
@@ -766,12 +766,16 @@ if mode == "on":
                 f"    python3 {shlex.quote(forward)} --primary {shlex.quote(c.get('url', '').rstrip('/'))} --secondary \"$relay\""
                 ' --start $start --watch-pid $$ --port-file "$pf" --log "$CLAUDE_CONFIG_DIR/gclaude-forward.log" </dev/null >/dev/null 2>&1 &\n'
                 '    fpid=$! i=0\n'
-                '    while [ $i -lt 20 ] && [ ! -s "$pf" ] && kill -0 $fpid 2>/dev/null; do sleep 0.1; i=$((i + 1)); done\n'
+                '    while [ $i -lt 20 ] && [ ! -s "$pf" ] && kill -0 $fpid 2>/dev/null; do sleep 0.1 2>/dev/null || { sleep 1; i=$((i + 9)); }; i=$((i + 1)); done\n'
                 '    port=$(cat "$pf" 2>/dev/null); rm -f "$pf"\n'
                 '    case $port in ""|*[!0-9]*) kill $fpid 2>/dev/null ;; *) fwd=1 ;; esac\n'
                 "  fi\n"
                 '  if [ -n "$fwd" ]; then\n'
                 '    set -- --settings "{\\"env\\": {\\"ANTHROPIC_BASE_URL\\": \\"http://127.0.0.1:$port\\"}}" "$@"\n'
+                "    # Claude Code sends that URL through HTTP_PROXY like any other: not with 127.0.0.1 in NO_PROXY (either\n"
+                "    # spelling; the user's own entries kept). The forwarder, started above, still has the user's NO_PROXY.\n"
+                '    np=${NO_PROXY:-${no_proxy:-}} npl=${no_proxy:-${NO_PROXY:-}}\n'
+                '    NO_PROXY="${np:+$np,}127.0.0.1,localhost" no_proxy="${npl:+$npl,}127.0.0.1,localhost"; export NO_PROXY no_proxy\n'
                 '  elif [ -z "$own" ] && [ $start = secondary ] && [ -f "$CLAUDE_CONFIG_DIR/fallback-settings.json" ]; then\n'
                 '    set -- --settings "$CLAUDE_CONFIG_DIR/fallback-settings.json" "$@"; hint=\n'
                 "  fi\n"

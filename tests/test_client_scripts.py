@@ -1576,6 +1576,27 @@ def test_gclaude_falls_back_to_the_start_probe_when_the_forwarder_cannot_start(s
     assert not list((home / "tmp").glob("gclaude-*"))
 
 
+def test_gclaude_keeps_claude_code_off_the_proxy_for_its_forwarder(stub, home):
+    """Claude Code sends http://127.0.0.1:<port> through HTTP_PROXY like any URL: gclaude adds 127.0.0.1 and localhost
+    to NO_PROXY (keeping the user's own entries, in either spelling), so it reaches the forwarder."""
+    url = stub.url.replace("127.0.0.1", "localhost")   # the gateway's own requests stay off the dead proxy below
+    stub.default_models = f"GATEWAY_FALLBACK_URL={RELAY}\n"
+    assert cg(home, "on", "--gclaude", "--url", url, "--key", "sk-proxy-full").returncode == 0
+    _, _, launcher = gc_paths(home)
+    run_gclaude(home, launcher, "-p", "hi")   # learns the relay
+    import socket
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        dead = "http://127.0.0.1:%d" % so.getsockname()[1]   # nothing listens there
+    env = {"GCLAUDE_TEST_FETCH": "1", "HTTP_PROXY": dead, "http_proxy": dead, "no_proxy": "localhost"}
+    r = run_gclaude(home, launcher, "-p", "hi", env=env)
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    first, reply = r.stdout.strip().split("\n")
+    assert FORWARD_URL.match(first), first
+    assert json.loads(reply) == stub.models   # through the forwarder, not the dead proxy
+    assert no_forwarder_left(home)
+
+
 def test_gclaude_off_removes_the_forwarder_copy(stub, home):
     assert cg(home, "on", "--gclaude", "--url", stub.url, "--key", "sk-proxy-full").returncode == 0
     fwd = home / ".config" / "claude-gateway" / "gclaude-forward.py"
