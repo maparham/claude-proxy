@@ -41,6 +41,7 @@ import http.client
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -50,6 +51,24 @@ from urllib.parse import urlsplit
 HOP_BY_HOP = {"connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "expect"}
 CLOUDFLARE_ORIGIN_DOWN = (521, 522, 523, 530)
 CHUNK = 65536
+CA_BUNDLES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt")
+
+
+def build_ssl_context():
+    """Default verifying context; if Python has no CA certs (python.org macOS build without "Install Certificates"),
+    load the system bundle. Verification is never turned off."""
+    ctx = ssl.create_default_context()
+    if ctx.cert_store_stats()["x509_ca"] == 0:
+        capath = ssl.get_default_verify_paths().capath
+        if not (capath and os.path.isdir(capath) and os.listdir(capath)):
+            for bundle in CA_BUNDLES:
+                if os.path.isfile(bundle):
+                    ctx.load_verify_locations(cafile=bundle)
+                    break
+    return ctx
+
+
+SSL_CONTEXT = None
 
 
 def hop_by_hop(name):
@@ -67,8 +86,9 @@ class Upstream:
         self.prefix = parts.path.rstrip("/")
 
     def connection(self, timeout):
-        cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
-        return cls(self.host, self.port, timeout=timeout)
+        if not self.https:
+            return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=SSL_CONTEXT)
 
 
 class Replayable(Exception):
@@ -227,17 +247,26 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             self.end_headers()
             self.wfile.flush()
+            want = int(resp.getheader("Content-Length") or 0) if has_length and not no_body else None
+            sent = 0
             while not no_body:
                 piece = resp.read1(CHUNK)
                 if not piece:
                     break
+                sent += len(piece)
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece) if chunked else piece)
                 self.wfile.flush()
+            if want is not None and sent < want:   # upstream closed early: read1 returns b"" without raising
+                raise ConnectionError("truncated")
             if chunked:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
         except Exception:   # upstream or client dropped mid-stream: pass it on as a dropped connection
             self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)   # the client sees EOF now, not on its own timeout
+            except OSError:
+                pass
         finally:
             conn.close()
 
@@ -279,6 +308,8 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
+    global SSL_CONTEXT
+    SSL_CONTEXT = build_ssl_context()
     ap = argparse.ArgumentParser()
     ap.add_argument("--primary", required=True)
     ap.add_argument("--secondary", required=True)

@@ -35,6 +35,7 @@ class Upstream:
         self.stall_upload = stall_upload   # accept the request, then never read its body
         self.chunks = None          # answer with these chunks, chunk_delay apart, instead of a plain body
         self.chunk_delay = 0.0
+        self.truncate = False       # promise Content-Length 100, send 10 bytes, close
         self.delay = 0.0            # seconds before answering
         self.requests = []
         self.upload_sizes = []
@@ -82,6 +83,13 @@ class Upstream:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
                         self.wfile.flush()
                     self.wfile.write(b"0\r\n\r\n")
+                    return
+                if up.truncate:
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"0123456789")
+                    self.wfile.flush()
+                    self.close_connection = True
                     return
                 body = ("from " + up.name).encode()
                 self.send_header("Content-Type", "text/plain")
@@ -333,3 +341,35 @@ def test_logs_only_the_switch(upstream, tmp_path):
     _, port = start_forwarder(a, b, tmp=tmp_path, extra=["--log", str(log)])
     call(port, "POST", "/v1/messages", b"secret-body", {"x-api-key": "sk-secret"})
     assert log.read_text() == "gclaude-forward: now using %s\n" % b.netloc
+
+
+def test_a_truncated_response_reaches_the_client_as_a_dropped_connection(upstream, tmp_path):
+    a, b = upstream("primary"), upstream("secondary")
+    a.truncate = True
+    _, port = start_forwarder(a, b, tmp=tmp_path)
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)   # keep-alive client: must still see EOF
+    c.request("POST", "/v1/messages", body=b"{}")
+    r = c.getresponse()
+    t = time.time()
+    with pytest.raises(http.client.IncompleteRead):
+        r.read()
+    assert time.time() - t < 2 and b.requests == []
+
+
+def test_ssl_context_falls_back_to_the_system_bundle(tmp_path, monkeypatch):
+    import importlib.util
+    bundle = next((p for p in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt")
+                   if os.path.isfile(p)), None)
+    if bundle is None:
+        pytest.skip("no system CA bundle")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("SSL_CERT_FILE", str(empty / "none.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(empty))
+    spec = importlib.util.spec_from_file_location("gclaude_forward", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    import ssl
+    assert ssl.create_default_context().cert_store_stats()["x509_ca"] == 0   # the premise: nothing by default
+    ctx = mod.build_ssl_context()
+    assert ctx.cert_store_stats()["x509_ca"] > 0 and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
