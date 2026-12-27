@@ -13,7 +13,13 @@
 # parent (the cmd.exe running gclaude.cmd) is gone, or after the -Lease file (without one, -PortFile) is removed:
 # gclaude.cmd creates the lease before starting it and removes it when the session ends or when it gave up waiting
 # for the port (typed in a cmd window, gclaude runs in that window's own cmd.exe, which goes on). A lease already
-# gone when it is ready to write the port: it exits without writing it. On exit it removes both files.
+# gone when it is ready to write the port: it exits without writing it. It touches the lease every 10 minutes, so
+# gclaude.cmd's sweep of leftovers a day or more old (a closed console window leaves its files) spares it. On exit
+# it removes its files. A start that fails (a bad argument, no listener, PowerShell's constrained language) leaves
+# PORTFILE.fail, so gclaude.cmd stops waiting for the port at once.
+# gclaude.cmd starts it before its own /health check, so PowerShell's slow start overlaps that; it starts on -Start
+# (default primary) and, when PORTFILE.secondary exists at its first request (gclaude.cmd's check failed), on the
+# secondary instead, read once.
 #
 # What it does with a request (everything else is passed through as is: method, path, headers incl. x-api-key and
 # Authorization, status, body; only Host is rewritten to the upstream and hop-by-hop headers are dropped):
@@ -21,22 +27,32 @@
 # - It replays on the other upstream, once, ONLY when the gateway cannot have run the request: the connect or TLS
 #   handshake fails or takes over 5 s; sending the body makes no progress for 5 s (or the connection breaks while
 #   sending); or the upstream answers Cloudflare's origin-unreachable 521, 522, 523, 530, or 502 with `server:
-#   cloudflare`. The upstream that then answers becomes current (stays until the next switch).
+#   cloudflare`. The upstream that then answers becomes current (stays until the next switch). "Sent" means the
+#   peer acknowledged it: a body that fits in the send buffer is written at once, so it then waits until the peer
+#   has acknowledged as many bytes as it wrote (SIO_TCP_INFO on Windows 10 1703 and later, SO_NWRITE on macOS;
+#   elsewhere, or when that can't be read, it doesn't wait).
 # - Never replays once a response byte was passed on, and never after the body was sent and the connection broke
 #   without a status line (the gateway may have run it): that answers 502. A real gateway 502 is passed on.
-# - No response headers within 120 s after the body was sent: answers 504, no replay, no switch.
+# - No response headers within 120 s after the body was sent: answers 504, no replay.
+# - After that 502 or 504, or when the upstream breaks off a reply, the other upstream becomes current, so Claude
+#   Code's retry goes there. Claude Code closing its own connection (Esc) changes nothing.
 # - Both upstreams fail: answers 502 {"type":"error","error":{"type":"api_error","message":"gclaude: neither
 #   <primary host> nor <secondary host> answers"}}.
 # - Streaming is not buffered: a body with no Content-Length (SSE) goes to Claude Code in the pieces it arrives in
 #   (re-chunked). A drop mid-stream, or a reply shorter than its Content-Length, is passed on as a dropped connection.
-# - Requests are served in parallel (main turn, title call, statusline) by 32 workers, one upstream connection each.
+# - Requests are served in parallel (main turn, title call, statusline) by 16 workers, one upstream connection each.
 #
 # Recovery: while the secondary is current, every -ProbeInterval seconds (default 30) it POSTs 64 KB of zeros to
 # <primary>/health (the same probe gclaude makes at start, 3 s timeouts); a 2xx-4xx answer makes the primary current.
 #
 # Privacy: never logs or stores bodies, headers or keys. With -Log, the only thing written is one line per switch
 # (which upstream is current), so nothing reaches the terminal. It speaks HTTP itself over TcpClient/SslStream (TLS 1.2,
-# the system's certificate checks), so it never goes through a proxy, as Claude Code's own requests do not.
+# the system's certificate checks).
+#
+# Proxy: as Claude Code does for an https:// URL, it goes through https_proxy/HTTPS_PROXY, else http_proxy/HTTP_PROXY
+# (an http:// proxy URL, user:password@ allowed; others are ignored), with a CONNECT tunnel, except to hosts NO_PROXY
+# names; never the system's (WinINET) proxy, which Claude Code ignores too. A refused CONNECT is a failed connect.
+# gclaude.cmd adds localhost to NO_PROXY for Claude Code only after this has started.
 # -ConnectTimeout, -StallTimeout and -HeaderTimeout (5, 5, 120 s) exist for the tests. Windows PowerShell 5.1; it also
 # runs under pwsh elsewhere, where its tests check it.
 
@@ -55,12 +71,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+trap {   # a start that fails: PORTFILE.fail tells gclaude.cmd to stop waiting (New-Item: constrained language allows it)
+  try { New-Item -ItemType File -Force -Path "$PortFile.fail" | Out-Null } catch { }
+  try { [Environment]::Exit(1) } catch { }
+  exit 1
+}
+
 # What the workers and the probe share; text, so each runspace parses its own copy (a scriptblock would run back in
 # this one, which is busy watching the parent).
 $Lib = @'
 $ErrorActionPreference = 'Stop'
 $Latin1 = [Text.Encoding]::GetEncoding(28591)
 $HopByHop = @('connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'expect', 'host', 'content-length')
+$OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$OnMac = [bool](Get-Variable -Name IsMacOS -ValueOnly -ErrorAction SilentlyContinue)
 
 function Use-Upstream($shared, [int]$index) {   # makes it current; one log line when that is a switch
   [Threading.Monitor]::Enter($shared.SyncRoot)
@@ -76,15 +100,37 @@ function Close-Conn($conn) {
   if ($conn) { try { $conn.Stream.Dispose() } catch { }; try { $conn.Tcp.Close() } catch { } }
 }
 
-function Open-Upstream($up, [int]$ms) {   # TCP (and TLS) within $ms each; throws when it can't
+function Test-NoProxy($up) {   # NO_PROXY names this host (as Python's urllib reads it: *, host, .domain, host:port)
+  $list = [string]$shared.NoProxy
+  if (-not $list) { return $false }
+  if ($list.Trim() -eq '*') { return $true }
+  $h = $up.Host.ToLowerInvariant()
+  foreach ($e in $list.Split(',')) {
+    $e = $e.Trim().TrimStart('.').ToLowerInvariant()
+    $m = [regex]::Match($e, '^(.+):(\d+)$')
+    if ($m.Success) { if ([int]$m.Groups[2].Value -ne $up.Port) { continue }; $e = $m.Groups[1].Value }
+    if ($e -and ($h -eq $e -or $h.EndsWith('.' + $e))) { return $true }
+  }
+  return $false
+}
+
+function Open-Upstream($up, [int]$ms) {   # TCP (through the proxy, if any) and TLS within $ms each; throws when it can't
+  $proxy = $shared.Proxy
+  if ($proxy -and (Test-NoProxy $up)) { $proxy = $null }
   $tcp = New-Object Net.Sockets.TcpClient
   try {
     $tcp.NoDelay = $true
-    $task = $tcp.ConnectAsync($up.Host, $up.Port)
+    if ($proxy) { $task = $tcp.ConnectAsync($proxy.Host, $proxy.Port) } else { $task = $tcp.ConnectAsync($up.Host, $up.Port) }
     if (-not $task.Wait($ms)) { throw 'connect timed out' }
     $tcp.ReceiveTimeout = $ms
     $tcp.SendTimeout = $ms
     $stream = $tcp.GetStream()
+    if ($proxy) {   # a CONNECT tunnel: anything but a 200 is a failed connect
+      $target = $up.Host + ':' + $up.Port
+      $ask = $Latin1.GetBytes("CONNECT $target HTTP/1.1`r`nHost: $target`r`n" + $proxy.Auth + "`r`n")
+      $stream.Write($ask, 0, $ask.Length)
+      if ((Read-Head @{ Stream = $stream; Buf = (New-Object byte[] 4096); Pos = 0; Len = 0 }).Status -ne 200) { throw 'the proxy refused' }
+    }
     if ($up.Https) {
       $ssl = New-Object Net.Security.SslStream($stream, $false)
       $ssl.AuthenticateAsClient($up.Host, $null, [Security.Authentication.SslProtocols]::Tls12, $false)
@@ -94,9 +140,49 @@ function Open-Upstream($up, [int]$ms) {   # TCP (and TLS) within $ms each; throw
   } catch { $tcp.Close(); throw }
 }
 
+function Get-Acked($sock) {   # Windows: bytes the peer acknowledged, at most (SIO_TCP_INFO v0: BytesOut - BytesInFlight)
+  try {   # $null when it can't tell (before Windows 10 1703, or a reply that does not look right)
+    $info = New-Object byte[] 88
+    if ($sock.IOControl(-671088601, [BitConverter]::GetBytes([int]0), $info) -lt 64) { return $null }
+    $state = [BitConverter]::ToInt32($info, 0); $mss = [BitConverter]::ToUInt32($info, 4)
+    $inFlight = [BitConverter]::ToUInt32($info, 28); $out = [BitConverter]::ToUInt64($info, 48)
+    if ($state -ne 4 -or $mss -lt 88 -or $mss -gt 65535 -or $inFlight -gt $out) { return $null }   # 4: established
+    return [long]($out - $inFlight)
+  } catch { return $null }
+}
+
+function Get-Unacked($sock, $start, [long]$written) {   # of the $written bytes, those not acknowledged yet; $null: unknown
+  if ($OnWindows) {   # written bytes (TLS adds some), less those acknowledged since $start: never more than the truth
+    if ($null -eq $start) { return $null }
+    $acked = Get-Acked $sock
+    if ($null -eq $acked) { return $null }
+    return [Math]::Max([long]0, [long]$start + $written - $acked)
+  }
+  if ($OnMac) {   # SO_NWRITE: what the send queue holds
+    try { $b = New-Object byte[] 4; [void]$sock.GetRawSocketOption(0xffff, 0x1024, $b); return [long][BitConverter]::ToInt32($b, 0) } catch { return $null }
+  }
+  return $null
+}
+
+function Wait-Acked($sock, $start, [long]$written, [int]$stallMs) {   # throws when acknowledgements stop for $stallMs
+  $left = Get-Unacked $sock $start $written
+  $last = $left
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  while ($left) {   # $null (can't tell) or 0: done
+    if ($left -lt $last) { $last = $left; $watch.Reset(); $watch.Start() }
+    elseif ($watch.ElapsedMilliseconds -ge $stallMs) { throw 'upload stalled' }
+    Start-Sleep -Milliseconds 10
+    $left = Get-Unacked $sock $start $written
+  }
+}
+
 function Send-Request($conn, $up, [string]$method, [string]$path, $headers, [byte[]]$body, [int]$stallMs) {
-  # Headers, then the body 64 KB at a time: a piece that can't be sent within $stallMs throws (a stalled upload).
+  # Headers, then the body 64 KB at a time: a piece that can't be sent within $stallMs throws (a stalled upload), as
+  # does a body the peer stops acknowledging for $stallMs once it is all written.
   $conn.Tcp.SendTimeout = $stallMs
+  $sock = $conn.Tcp.Client
+  $start = $null
+  if ($OnWindows) { $start = Get-Acked $sock }
   $sb = New-Object Text.StringBuilder
   [void]$sb.Append("$method $($up.Prefix)$path HTTP/1.1`r`nHost: $($up.Netloc)`r`n")
   foreach ($h in $headers) { if ($HopByHop -notcontains $h[0].ToLowerInvariant() -and -not $h[0].ToLowerInvariant().StartsWith('proxy-')) { [void]$sb.Append($h[0] + ': ' + $h[1] + "`r`n") } }
@@ -106,9 +192,14 @@ function Send-Request($conn, $up, [string]$method, [string]$path, $headers, [byt
   $conn.Stream.Write($head, 0, $head.Length)
   for ($i = 0; $i -lt $body.Length; $i += 65536) { $conn.Stream.Write($body, $i, [Math]::Min(65536, $body.Length - $i)) }
   $conn.Stream.Flush()
+  Wait-Acked $sock $start ($head.Length + $body.Length) $stallMs
 }
 
-function Fill($conn) { $conn.Pos = 0; $conn.Len = $conn.Stream.Read($conn.Buf, 0, $conn.Buf.Length); return $conn.Len -gt 0 }
+function Fill($conn) {   # an upstream read that fails marks the connection (UpFail): the upstream broke, not the client
+  $conn.Pos = 0
+  try { $conn.Len = $conn.Stream.Read($conn.Buf, 0, $conn.Buf.Length) } catch { $conn.UpFail = $true; throw }
+  return $conn.Len -gt 0
+}
 
 function Read-Line($conn) {   # one line without its CRLF; $null at the end of the stream
   $ms = New-Object IO.MemoryStream
@@ -174,8 +265,8 @@ function Copy-Out($conn, $out, [long]$count) {   # $count bytes, or to the end w
       $want = $conn.Buf.Length
       if ($count -gt 0 -and $count -lt $want) { $want = [int]$count }
       $conn.Pos = 0
-      $conn.Len = $conn.Stream.Read($conn.Buf, 0, $want)
-      if ($conn.Len -le 0) { $conn.Len = 0; if ($count -gt 0) { throw 'truncated' }; return }
+      try { $conn.Len = $conn.Stream.Read($conn.Buf, 0, $want) } catch { $conn.UpFail = $true; throw }
+      if ($conn.Len -le 0) { $conn.Len = 0; if ($count -gt 0) { $conn.UpFail = $true; throw 'truncated' }; return }
     }
     $n = $conn.Len - $conn.Pos
     if ($count -gt 0 -and $n -gt $count) { $n = [int]$count }
@@ -186,7 +277,7 @@ function Copy-Out($conn, $out, [long]$count) {   # $count bytes, or to the end w
   }
 }
 
-function Send-Reply($ctx, $conn, $head) {   # the upstream's answer, passed on as it arrives; after this, no replay
+function Send-Reply($ctx, $conn, $head, [int]$index) {   # the upstream's answer, passed on as it arrives; after this, no replay
   $res = $ctx.Response
   $method = $ctx.Request.HttpMethod
   try {
@@ -207,8 +298,8 @@ function Send-Reply($ctx, $conn, $head) {   # the upstream's answer, passed on a
     if ($chunked) {
       while ($true) {
         $line = Read-Line $conn
-        if ($null -eq $line) { throw 'truncated' }
-        $size = [Convert]::ToInt64(($line.Split(';')[0].Trim()), 16)
+        if ($null -eq $line) { $conn.UpFail = $true; throw 'truncated' }
+        try { $size = [Convert]::ToInt64(($line.Split(';')[0].Trim()), 16) } catch { $conn.UpFail = $true; throw }
         if ($size -eq 0) { break }
         Copy-Out $conn $out $size
         [void](Read-Line $conn)
@@ -216,11 +307,24 @@ function Send-Reply($ctx, $conn, $head) {   # the upstream's answer, passed on a
     } elseif ($null -ne $length) { Copy-Out $conn $out ([long]$length) } else { Copy-Out $conn $out -1 }
     $res.Close()
   } catch {
+    if ($conn.UpFail) { Use-Upstream $shared (1 - $index) }   # the upstream broke off: Claude Code's retry goes elsewhere
     try { $res.Abort() } catch { }   # upstream or client dropped mid-reply: the client sees the connection end
   } finally { Close-Conn $conn }
 }
 
 function Forward($ctx) {
+  if (-not $shared.Checked) {   # gclaude.cmd's /health check failed after this started: the secondary, read once
+    [Threading.Monitor]::Enter($shared.SyncRoot)
+    try {
+      if (-not $shared.Checked) {
+        $shared.Checked = $true
+        if (Test-Path -LiteralPath $shared.Marker) {
+          $shared.Current = 1
+          Remove-Item -LiteralPath $shared.Marker -Force -ErrorAction SilentlyContinue
+        }
+      }
+    } finally { [Threading.Monitor]::Exit($shared.SyncRoot) }
+  }
   $req = $ctx.Request
   $ms = New-Object IO.MemoryStream
   $req.InputStream.CopyTo($ms)
@@ -245,7 +349,8 @@ function Forward($ctx) {
       $head = Read-Head $conn
     } catch {
       Close-Conn $conn
-      if ($phase -eq 'head') {
+      if ($phase -eq 'head') {   # not replayed (the gateway may have run it), but Claude Code's retry goes elsewhere
+        Use-Upstream $shared (1 - $index)
         if ((Is-Timeout $_.Exception) -or $watch.ElapsedMilliseconds -ge $shared.HeaderMs - 100) {
           Send-Json $ctx 504 ('gclaude: ' + $up.Netloc + ' sent no reply')
         } else { Send-Json $ctx 502 ('gclaude: ' + $up.Netloc + ' closed the connection') }
@@ -260,7 +365,7 @@ function Forward($ctx) {
       continue   # Cloudflare could not reach the gateway
     }
     if ($failed) { Use-Upstream $shared $index }
-    Send-Reply $ctx $conn $head
+    Send-Reply $ctx $conn $head $index
     return
   }
   Send-Json $ctx 502 ('gclaude: neither ' + $shared.Ups[0].Netloc + ' nor ' + $shared.Ups[1].Netloc + ' answers')
@@ -302,15 +407,40 @@ function New-Upstream([string]$Url) {
   return @{ Https = $https; Host = $hp.Groups[1].Value; Port = $port; Netloc = $netloc; Prefix = $m.Groups[3].Value.TrimEnd('/') }
 }
 
+function Get-Proxy {   # the proxy Claude Code uses for an https:// URL: @{ Host; Port; Auth } or $null
+  $url = ''
+  foreach ($n in @('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY')) {
+    $v = [string][Environment]::GetEnvironmentVariable($n)
+    if ($v.Trim()) { $url = $v.Trim(); break }
+  }
+  if (-not $url) { return $null }
+  if ($url -notmatch '://') { $url = 'http://' + $url }
+  $m = [regex]::Match($url, '^http://(?:([^:@/]*)(?::([^@/]*))?@)?([^:/@?#]+)(?::(\d+))?/?$', 'IgnoreCase')
+  if (-not $m.Success) { return $null }
+  $auth = ''
+  if ($m.Groups[1].Success) {
+    $cred = [Uri]::UnescapeDataString($m.Groups[1].Value) + ':' + [Uri]::UnescapeDataString($m.Groups[2].Value)
+    $auth = 'Proxy-Authorization: Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($cred)) + "`r`n"
+  }
+  $port = 80
+  if ($m.Groups[4].Success) { $port = [int]$m.Groups[4].Value }
+  return @{ Host = $m.Groups[3].Value; Port = $port; Auth = $auth }
+}
+
 if ($Secondary -notmatch '^https?://') {   # gclaude's fallback-settings.json
   $Secondary = [string]((Get-Content -Raw -LiteralPath $Secondary | ConvertFrom-Json).env.ANTHROPIC_BASE_URL)
 }
+$noProxy = ''
+foreach ($n in @('no_proxy', 'NO_PROXY')) { $v = [string][Environment]::GetEnvironmentVariable($n); if ($v) { $noProxy = $v; break } }
 $shared = [hashtable]::Synchronized(@{
   Ups = @((New-Upstream $Primary), (New-Upstream $Secondary))
   Current = $(if ($Start -eq 'secondary') { 1 } else { 0 })
   Log = $Log
   ProbeInterval = $ProbeInterval
   ConnectMs = [int]($ConnectTimeout * 1000); StallMs = [int]($StallTimeout * 1000); HeaderMs = [int]($HeaderTimeout * 1000)
+  Proxy = (Get-Proxy)
+  NoProxy = $noProxy
+  Marker = "$PortFile.secondary"; Checked = $false
 })
 
 # A free port: the system picks one for a loopback TcpListener; HttpListener then takes it for localhost (on Windows
@@ -336,10 +466,10 @@ if (Test-Path -LiteralPath $PortFile) { Remove-Item -LiteralPath $PortFile -Forc
 [IO.File]::Move($tmp, $PortFile)
 
 $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
-$pool = [RunspaceFactory]::CreateRunspacePool(1, 33, $iss, $Host)
+$pool = [RunspaceFactory]::CreateRunspacePool(1, 17, $iss, $Host)
 $pool.Open()
 $running = New-Object Collections.ArrayList
-foreach ($script in (@($Worker) * 32) + @($ProbeLoop)) {
+foreach ($script in (@($Worker) * 16) + @($ProbeLoop)) {
   $ps = [PowerShell]::Create()
   $ps.RunspacePool = $pool
   [void]$ps.AddScript("param(`$shared)`n" + $Lib + "`n" + $script).AddArgument($shared)
@@ -355,15 +485,20 @@ try {
   $parentStart = (Get-Process -Id $parentId).StartTime
 } catch { }
 
+$touched = [Diagnostics.Stopwatch]::StartNew()
 while ($true) {
   Start-Sleep -Milliseconds 500
   if (-not (Test-Path -LiteralPath $Lease)) { break }   # gclaude.cmd ended the session, or gave up on this start
+  if ($touched.Elapsed.TotalMinutes -ge 10) {   # alive: spared by gclaude.cmd's sweep of day-old leftovers
+    try { [IO.File]::SetLastWriteTime($Lease, [DateTime]::Now) } catch { }
+    $touched.Reset(); $touched.Start()
+  }
   if ($parentId) {
     $p = Get-Process -Id $parentId -ErrorAction SilentlyContinue
     if (-not $p) { break }
     try { if ($parentStart -and $p.StartTime -ne $parentStart) { break } } catch { }   # its number, reused
   }
 }
-Remove-Item -LiteralPath $PortFile, $Lease -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $PortFile, $Lease, $shared.Marker, "$PortFile.fail" -Force -ErrorAction SilentlyContinue
 try { $listener.Stop() } catch { }
 [Environment]::Exit(0)

@@ -1115,7 +1115,7 @@ def test_login_authorizes_again_and_a_key_alone_keeps_the_saved_gateway(installe
 # Windows PowerShell 5.1 on Windows; elsewhere pwsh where it is installed, so its logic is checked off Windows too (the
 # launcher that starts it, gclaude.cmd, runs only on Windows).
 
-from tests.test_gclaude_forward import Upstream   # noqa: E402  (the fake gateway the Python forwarder's tests use)
+from tests.test_gclaude_forward import PROXY_VARS, SMALL_STALL, ConnectProxy, Upstream   # noqa: E402  (the Python forwarder's)
 
 FORWARD = WINDOWS / "gclaude-forward.ps1"
 FWD_SHELL = "powershell.exe" if sys.platform == "win32" else shutil.which("pwsh")
@@ -1124,7 +1124,9 @@ FWD_SHORT = ["-ConnectTimeout", "1", "-StallTimeout", "1"]   # the real ones are
 
 
 @pytest.fixture
-def ups():
+def ups(monkeypatch):
+    for name in PROXY_VARS:   # the forwarder honours them; each test sets its own
+        monkeypatch.delenv(name, raising=False)
     made, procs = [], []
 
     def make(*a, **kw):
@@ -1267,6 +1269,7 @@ def test_forward_ps1_does_not_replay_once_the_body_was_sent(ups, tmp_path):
         status, data, _ = fcall(port, "POST", "/v1/messages", b"{}")
         assert status == 502 and json.loads(data)["error"]["message"] == "gclaude: %s closed the connection" % url[7:]
         assert b.requests == []
+        assert fcall(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from secondary")   # the retry: the other one
     finally:
         srv.close()
 
@@ -1338,13 +1341,15 @@ def test_forward_ps1_both_down_gives_a_502_naming_both_hosts(ups, tmp_path):
 
 
 @on_powershell
-def test_forward_ps1_replies_504_when_no_headers_come_and_does_not_switch(ups, tmp_path):
+def test_forward_ps1_replies_504_when_no_headers_come_and_moves_the_next_request(ups, tmp_path):
     a, b = ups("primary"), ups("secondary")
     a.delay = 3
     _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, extra=["-HeaderTimeout", "1"])
     status, data, _ = fcall(port, "POST", "/v1/messages", b"{}")
     assert status == 504 and json.loads(data)["error"]["message"] == "gclaude: %s sent no reply" % a.netloc
-    assert b.requests == []
+    assert b.requests == []   # not replayed: the gateway may be running it
+    assert fcall(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from secondary")   # Claude Code's retry
+    assert len(a.requests) == 1
 
 
 @on_powershell
@@ -1360,6 +1365,7 @@ def test_forward_ps1_drops_the_client_connection_on_a_truncated_response(ups, tm
     with pytest.raises((http.client.IncompleteRead, ConnectionError)):
         r.read()
     assert time.time() - t < 2 and b.requests == []
+    assert fcall(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from secondary")   # the retry: the other one
 
 
 @on_powershell
@@ -1470,3 +1476,100 @@ def test_forward_ps1_that_starts_after_gclaude_gave_up_exits_without_a_port(ups,
     ups.procs.append(proc)
     assert proc.wait(timeout=20) == 0
     assert not pf.exists() and not (tmp_path / "port.tmp").exists()
+
+
+@on_powershell
+@pytest.mark.skipif(sys.platform.startswith("linux"), reason="pwsh on Linux has no way to read the send queue")
+def test_forward_ps1_fails_over_when_a_small_upload_stalls(ups, tmp_path):
+    """A body that fits in the kernel's send buffer is written at once: the forwarder waits for the peer to
+    acknowledge it (SIO_TCP_INFO on Windows, SO_NWRITE on macOS) and replays when that stops."""
+    a, b = ups("primary", stall_upload=True), ups("secondary")
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, extra=["-HeaderTimeout", "10"])
+    t = time.time()
+    status, data, _ = fcall(port, "POST", "/v1/messages", os.urandom(SMALL_STALL))
+    assert (status, data) == (200, b"from secondary") and time.time() - t < 5
+    assert len(a.requests) == 1
+
+
+@on_powershell
+def test_forward_ps1_a_client_that_goes_away_mid_stream_does_not_move_the_next_request(ups, tmp_path):
+    import http.client
+    import socket as so
+    a, b = ups("primary"), ups("secondary")
+    a.chunks, a.chunk_delay = [b"data: %d\n\n" % i for i in range(4)], 0.5
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    c = http.client.HTTPConnection("localhost", port, timeout=10)
+    c.request("POST", "/v1/messages", body=b"{}")
+    assert c.getresponse().read1(65536) == b"data: 0\n\n"
+    c.sock.shutdown(so.SHUT_RDWR)
+    c.close()
+    time.sleep(2.2)   # the forwarder has tried to pass on the rest by now
+    a.chunks = None
+    assert fcall(port, "POST", "/v1/messages", b"{}")[:2] == (200, b"from primary")
+    assert b.requests == []
+
+
+@on_powershell
+def test_forward_ps1_goes_through_the_proxy_claude_code_would_use(ups, tmp_path, monkeypatch):
+    """https_proxy/HTTPS_PROXY (user:password@ too), else http_proxy/HTTP_PROXY, through a CONNECT tunnel; the
+    probe too; NO_PROXY's hosts direct."""
+    a, b = ups("primary"), ups("secondary")
+    proxy = ConnectProxy()
+    try:
+        monkeypatch.setenv("HTTPS_PROXY", "http://me:p%%40ss@127.0.0.1:%d" % proxy.port)
+        _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+        assert fcall(port, "POST", "/v1/messages", b"hello", {"x-api-key": "sk-secret"})[:2] == (200, b"from primary")
+        assert proxy.connects == [a.netloc] and proxy.auth == ["Basic bWU6cEBzcw=="]   # me:p@ss
+        assert a.requests[0][3]["x-api-key"] == "sk-secret" and "proxy-authorization" not in a.requests[0][3]
+        monkeypatch.delenv("HTTPS_PROXY")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:%d" % proxy.port)   # as Claude Code falls back to it
+        _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, start="secondary", probe_interval=1)
+        deadline = time.time() + 5
+        while ("POST", "/health") not in a.paths() and time.time() < deadline:
+            time.sleep(0.1)
+        assert proxy.connects[1:] == [a.netloc] and proxy.auth[1:] == [None]   # the probe, through it
+        monkeypatch.setenv("NO_PROXY", "example.com, 127.0.0.1")
+        _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+        assert fcall(port)[:2] == (200, b"from primary") and len(proxy.connects) == 2
+    finally:
+        proxy.close()
+
+
+@on_powershell
+def test_forward_ps1_counts_a_refused_connect_as_a_connect_failure(ups, tmp_path, monkeypatch):
+    a, b = ups("primary"), ups("secondary")
+    proxy = ConnectProxy(refuse={a.port})
+    try:
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:%d" % proxy.port)
+        _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+        assert fcall(port, "POST", "/v1/messages", b"x")[:2] == (200, b"from secondary")
+        assert proxy.connects == [a.netloc, b.netloc] and a.requests == []
+    finally:
+        proxy.close()
+
+
+@on_powershell
+def test_forward_ps1_starts_on_the_relay_when_gclaude_leaves_a_secondary_file(ups, tmp_path):
+    """gclaude.cmd starts it before its /health check, so PowerShell's slow start overlaps the check; when the check
+    fails it leaves PORTFILE.secondary, which the forwarder reads before its first request (not a switch: no log)."""
+    a, b = ups("primary"), ups("secondary")
+    log = tmp_path / "fwd.log"
+    _, port, pf = start_ps_forwarder(ups, tmp_path, a, b, extra=["-Log", str(log)])
+    marker = Path(str(pf) + ".secondary")
+    marker.write_text("")
+    assert fcall(port)[:2] == (200, b"from secondary") and a.requests == []
+    assert not marker.exists() and not log.exists()
+    marker.write_text("")   # read once: a later one changes nothing
+    assert fcall(port)[:2] == (200, b"from secondary")
+
+
+@on_powershell
+def test_forward_ps1_leaves_a_fail_file_when_it_cannot_start(ups, tmp_path):
+    """gclaude.cmd stops waiting for the port at once rather than after 5 s."""
+    a = ups("primary")
+    pf = tmp_path / "port"
+    proc = subprocess.Popen(fwd_command(a, str(tmp_path / "no-such-settings.json"), pf),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ups.procs.append(proc)
+    assert proc.wait(timeout=20) != 0
+    assert Path(str(pf) + ".fail").exists() and not pf.exists()
