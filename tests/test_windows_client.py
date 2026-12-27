@@ -327,7 +327,11 @@ def fake_claude(win, tmp_path):
     d.mkdir()
     (d / "saw.ps1").write_text("if ($args -contains '--version') { '2.1.0 (Claude Code)'; exit 0 }   # install.ps1's check\n"
                                "[IO.File]::WriteAllText($env:GW_OUT, $env:CLAUDE_CONFIG_DIR + '|' + ($args -join ' '))\n"
-                               "if ($env:GW_SIGNOUT) { [IO.File]::WriteAllText((Join-Path $env:CLAUDE_CONFIG_DIR 'signed-out'), $env:GW_SIGNOUT) }\n")
+                               "if ($env:GW_SIGNOUT) { [IO.File]::WriteAllText((Join-Path $env:CLAUDE_CONFIG_DIR 'signed-out'), $env:GW_SIGNOUT) }\n"
+                               # GW_FETCH: one request to the URL its --settings JSON names, as Claude Code's first would make
+                               "if ($env:GW_FETCH -and $args[0] -eq '--settings' -and $args[1].StartsWith('{')) {\n"
+                               "  $u = ($args[1] | ConvertFrom-Json).env.ANTHROPIC_BASE_URL\n"
+                               "  [IO.File]::WriteAllText($env:GW_FETCH, (Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 \"$u/v1/models\").Content) }\n")
     (d / "claude.cmd").write_text('@powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0saw.ps1" %*\r\n')
     return {"PATH": f"{d};{win.env['PATH']}", "GW_OUT": str(tmp_path / "claude-saw.txt")}
 
@@ -643,28 +647,114 @@ def test_gclaude_knows_the_relay_from_the_install(gclaude, installed, stub, tmp_
     assert json.loads(relay.read_text(encoding="utf-8")) == {"env": {"ANTHROPIC_BASE_URL": "https://relay.example.com"}}
 
 
+FORWARD_SAW = re.compile(r'^--settings \{"env": \{"ANTHROPIC_BASE_URL": "http://localhost:(\d+)"\}\} ')
+
+
+def forwarder_args(win):
+    """Wraps the installed forwarder so each start appends its arguments to a file; returns that file."""
+    fwd = win.config / "gclaude-forward.ps1"
+    real = win.home / "real-forward.ps1"
+    shutil.move(fwd, real)
+    log = win.home / "forward-args.txt"
+    fwd.write_text(f"[IO.File]::AppendAllText('{log}', ($args -join ' ') + \"`n\")\n& '{real}' @args\n")
+    return log
+
+
+def forwarder_gone(port):
+    for _ in range(80):   # it checks every 0.5 s whether its port file or its parent is gone
+        if refused(port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 @on_windows
-def test_gclaude_starts_on_the_relay_the_dashboard_names_when_the_gateway_does_not_answer(gclaude, installed, stub, tmp_path):
-    """The dashboard names a relay; gclaude keeps it in a settings file and passes that with --settings (which outranks
-    settings.json) only when the gateway's /health fails, and never over the user's own --settings."""
+def test_gclaude_goes_through_the_forwarder_when_a_relay_is_known(gclaude, installed, stub, tmp_path):
+    """The dashboard names a relay; while it is known gclaude starts Claude Code on a per-session
+    gclaude-forward.ps1 (a localhost URL in --settings, which outranks settings.json) that passes each request to the
+    gateway or the relay, whichever answers, and ends with the session. It starts on the relay when the gateway's
+    /health fails; never over the user's own --settings."""
+    win = installed
+    relay = win.gdir / "fallback-settings.json"
+    assert (win.config / "gclaude-forward.ps1").read_bytes() == FORWARD.read_bytes()   # beside statusline.ps1
+    stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0
+    assert json.loads(relay.read_text(encoding="utf-8")) == {"env": {"ANTHROPIC_BASE_URL": "https://relay.example.com"}}
+    args = forwarder_args(win)
+    fake = fake_claude(win, tmp_path)
+    fetched = tmp_path / "fetched.txt"
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake, GW_FETCH=str(fetched))
+    assert r.returncode == 0 and r.out.strip() == "", r.out   # silently
+    gdir, saw = claude_saw(tmp_path).split("|", 1)
+    m = FORWARD_SAW.match(saw)
+    assert gdir == str(win.gdir) and m and saw.endswith(" -p hi"), saw
+    assert json.loads(fetched.read_text(encoding="utf-8")) == {"data": [], "has_more": False}   # the stub, through it
+    assert [b for p, _, b in stub.requests if p == "/health"][-1] == {"size": 65536}
+    first = args.read_text().splitlines()[0].split()
+    assert first[:6] == ["-Primary", stub.url, "-Secondary", str(relay), "-Start", "primary"], first
+    assert f"-Log {win.gdir}\\gclaude-forward.log" in args.read_text()
+    assert forwarder_gone(int(m.group(1)))   # it ended with the session
+    assert not list(win.gdir.glob("gclaude-forward-*"))   # its port file too
+    stub.health = 502
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    assert r.returncode == 0 and FORWARD_SAW.match(claude_saw(tmp_path).split("|", 1)[1]), r.out
+    assert "-Start secondary" in args.read_text().splitlines()[1]
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "--settings", "mine.json"], **fake)
+    assert claude_saw(tmp_path) == f"{win.gdir}|--settings mine.json", r.out   # the user's own: no forwarder
+    assert len(args.read_text().splitlines()) == 2
+    assert "relay: https://relay.example.com" in win.cg("status").out
+    assert win.cg("off").returncode == 0 and not relay.exists() and not (win.gdir / "probe.bin").exists()
+    assert not (win.config / "gclaude-forward.ps1").exists()
+
+
+@on_windows
+def test_gclaude_falls_back_to_the_relay_file_when_the_forwarder_cannot_start(gclaude, installed, stub, tmp_path):
+    """Without a forwarder gclaude does what it did before it had one: the relay's settings file when /health fails."""
     win = installed
     relay = win.gdir / "fallback-settings.json"
     stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0 and relay.exists()
+    (win.config / "gclaude-forward.ps1").write_text("exit 1\n")
     fake = fake_claude(win, tmp_path)
-    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)   # the gateway answers: as before
-    assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|-p hi", r.out
-    assert json.loads(relay.read_text(encoding="utf-8")) == {"env": {"ANTHROPIC_BASE_URL": "https://relay.example.com"}}
-    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
-    assert claude_saw(tmp_path) == f"{win.gdir}|-p hi" and "/health" in stub.paths(), r.out
-    assert [b for p, _, b in stub.requests if p == "/health"][-1] == {"size": 65536}
     stub.health = 502
     r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
     assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|--settings {relay} -p hi", r.out
     assert "relay" not in r.out, r.out   # silently
-    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "--settings", "mine.json"], **fake)
-    assert claude_saw(tmp_path) == f"{win.gdir}|--settings mine.json", r.out
-    assert "relay: https://relay.example.com" in win.cg("status").out
-    assert win.cg("off").returncode == 0 and not relay.exists() and not (win.gdir / "probe.bin").exists()
+    stub.health = 200
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|-p hi", r.out
+    assert not list(win.gdir.glob("gclaude-forward-*"))
+
+
+@on_windows
+def test_gclaude_without_a_relay_starts_no_forwarder(gclaude, installed, stub, tmp_path):
+    win = installed
+    args = forwarder_args(win)
+    fake = fake_claude(win, tmp_path)
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "-p", "hi"], **fake)
+    assert r.returncode == 0 and claude_saw(tmp_path) == f"{win.gdir}|-p hi", r.out
+    assert not args.exists()
+
+
+@on_windows
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_gclaude_drops_a_pasted_forwarder_url_and_starts_its_own(gclaude, installed, stub, tmp_path, host):
+    """A command line from an earlier session pasted back names a forwarder that is gone: gclaude starts without it,
+    with a forwarder of its own. Settings that only look like it are the user's own."""
+    win = installed
+    stub.default_models = "GATEWAY_FALLBACK_URL=https://relay.example.com\n"
+    assert win.cg("on").returncode == 0
+    fake = fake_claude(win, tmp_path)
+    stale = json.dumps({"env": {"ANTHROPIC_BASE_URL": f"http://{host}:1"}})
+    fetched = tmp_path / "fetched.txt"
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "--settings", stale, "--resume", "abc"], **fake, GW_FETCH=str(fetched))
+    assert r.returncode == 0, r.out
+    saw = claude_saw(tmp_path).split("|", 1)[1]
+    assert FORWARD_SAW.match(saw) and saw.endswith(" --resume abc") and ":1\"" not in saw, saw
+    assert json.loads(fetched.read_text(encoding="utf-8")) == {"data": [], "has_more": False}
+    near = '{"env": {"ANTHROPIC_BASE_URL": "http://localhost:1"}, "x": "1"}'
+    r = win.run(["cmd.exe", "/d", "/c", "gclaude", "--settings", near, "-p", "hi"], **fake)
+    assert claude_saw(tmp_path) == f"{win.gdir}|--settings {near} -p hi", r.out
 
 
 @on_windows
@@ -981,3 +1071,339 @@ def test_login_authorizes_again_and_a_key_alone_keeps_the_saved_gateway(installe
     assert r.returncode == 0 and "/api/device/start" not in stub.paths(), r.out
     c = win.client()
     assert (c["url"], c["key"], c["dashboard"]) == (stub.url, "sk-proxy-three", stub.url)
+
+
+# ---------- gclaude-forward.ps1, the per-session forwarder, against fake upstreams ----------
+# Windows PowerShell 5.1 on Windows; elsewhere pwsh where it is installed, so its logic is checked off Windows too (the
+# launcher that starts it, gclaude.cmd, runs only on Windows).
+
+from tests.test_gclaude_forward import Upstream   # noqa: E402  (the fake gateway the Python forwarder's tests use)
+
+FORWARD = WINDOWS / "gclaude-forward.ps1"
+FWD_SHELL = "powershell.exe" if sys.platform == "win32" else shutil.which("pwsh")
+on_powershell = pytest.mark.skipif(not FWD_SHELL, reason="no PowerShell here")
+FWD_SHORT = ["-ConnectTimeout", "1", "-StallTimeout", "1"]   # the real ones are 5 s: too slow for tests
+
+
+@pytest.fixture
+def ups():
+    made, procs = [], []
+
+    def make(*a, **kw):
+        u = Upstream(*a, **kw)
+        made.append(u)
+        return u
+    make.procs = procs
+    yield make
+    for p in procs:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+    for u in made:
+        u.close()
+
+
+def fwd_command(primary, secondary, port_file, start="primary", probe_interval=30, extra=()):
+    return [FWD_SHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(FORWARD),
+            "-Primary", primary if isinstance(primary, str) else primary.url,
+            "-Secondary", secondary if isinstance(secondary, str) else secondary.url,
+            "-Start", start, "-PortFile", str(port_file), "-ProbeInterval", str(probe_interval), *FWD_SHORT, *extra]
+
+
+def wait_port(proc, pf, timeout=20):
+    deadline = time.time() + timeout
+    while not pf.exists():
+        if proc.poll() is not None or time.time() > deadline:
+            raise AssertionError("forwarder did not start: " + (proc.stderr.read().decode(errors="replace") if proc.stderr else ""))
+        time.sleep(0.05)
+    return int(pf.read_text().strip())
+
+
+def start_ps_forwarder(ups, tmp_path, primary, secondary, **kw):
+    pf = tmp_path / f"port-{time.time_ns()}"
+    proc = subprocess.Popen(fwd_command(primary, secondary, pf, **kw), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    ups.procs.append(proc)
+    return proc, wait_port(proc, pf), pf
+
+
+def fcall(port, method="GET", path="/v1/models", body=None, headers=None, timeout=20):
+    """As Claude Code reaches it: http://localhost:<port> (the listener answers that name)."""
+    import http.client
+    c = http.client.HTTPConnection("localhost", port, timeout=timeout)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r.status, data, r
+
+
+@on_powershell
+def test_forward_ps1_passes_a_request_to_the_primary_byte_for_byte(ups, tmp_path):
+    import hashlib
+    a, b = ups("primary"), ups("secondary")
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    body = os.urandom(2 * 1024 * 1024)
+    status, data, resp = fcall(port, "POST", "/v1/messages?beta=true", body, {"x-api-key": "sk-secret", "anthropic-version": "2023-06-01"})
+    assert (status, data) == (200, b"from primary")
+    assert resp.getheader("Content-Type") == "text/plain"
+    [(method, path, sha, headers)] = a.requests
+    assert (method, path, sha) == ("POST", "/v1/messages?beta=true", hashlib.sha256(body).hexdigest())
+    assert headers["x-api-key"] == "sk-secret" and headers["anthropic-version"] == "2023-06-01"
+    assert headers["host"] == a.netloc and headers["content-length"] == str(len(body))
+    assert b.requests == []
+
+
+@on_powershell
+def test_forward_ps1_fails_over_when_the_primary_refuses_and_stays_there(ups, tmp_path):
+    a, b = ups("primary", refuse=True), ups("secondary")
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    assert fcall(port, "POST", "/v1/messages", b"x")[:2] == (200, b"from secondary")
+    revived = ups("primary-back", port=a.port)   # the primary comes back: not tried until a probe passes
+    assert fcall(port, "POST", "/v1/messages", b"y")[:2] == (200, b"from secondary")
+    assert len(b.requests) == 2 and revived.requests == []
+
+
+@on_powershell
+@pytest.mark.parametrize("status,server", [(521, None), (522, None), (523, None), (530, None), (502, "cloudflare")])
+def test_forward_ps1_fails_over_on_cloudflare_origin_errors(ups, tmp_path, status, server):
+    import hashlib
+    a, b = ups("primary"), ups("secondary")
+    a.status, a.server_header = status, server
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    assert fcall(port, "POST", "/v1/messages", b"hello")[:2] == (200, b"from secondary")
+    assert b.requests[0][2] == hashlib.sha256(b"hello").hexdigest()   # replayed with its body
+    assert fcall(port)[:2] == (200, b"from secondary") and a.paths() == [("POST", "/v1/messages")]
+
+
+@on_powershell
+def test_forward_ps1_does_not_replay_a_gateway_502(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    a.status = 502
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    assert fcall(port, "POST", "/v1/messages", b"hello")[:2] == (502, b"from primary")
+    assert b.requests == []
+
+
+@on_powershell
+def test_forward_ps1_fails_over_when_the_upload_stalls(ups, tmp_path):
+    a, b = ups("primary", stall_upload=True), ups("secondary")
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    t = time.time()
+    status, data, _ = fcall(port, "POST", "/v1/messages", os.urandom(32 * 1024 * 1024))
+    assert (status, data) == (200, b"from secondary") and time.time() - t < 8
+    assert len(a.requests) == 1
+
+
+def drop_after_body_server():
+    """Reads a request's headers and body, then closes without a status line: the gateway may have run it."""
+    import socket as so
+    srv = so.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += c.recv(65536)
+            head, rest = data.split(b"\r\n\r\n", 1)
+            n = int(re.search(rb"(?i)content-length: *(\d+)", head).group(1))
+            while len(rest) < n:
+                rest += c.recv(65536)
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.getsockname()[1]
+
+
+@on_powershell
+def test_forward_ps1_does_not_replay_once_the_body_was_sent(ups, tmp_path):
+    srv, url = drop_after_body_server()
+    b = ups("secondary")
+    try:
+        _, port, _ = start_ps_forwarder(ups, tmp_path, url, b)
+        status, data, _ = fcall(port, "POST", "/v1/messages", b"{}")
+        assert status == 502 and json.loads(data)["error"]["message"] == "gclaude: %s closed the connection" % url[7:]
+        assert b.requests == []
+    finally:
+        srv.close()
+
+
+@on_powershell
+def test_forward_ps1_returns_to_the_primary_after_the_probe_passes(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, start="secondary", probe_interval=1)
+    assert fcall(port)[:2] == (200, b"from secondary") and a.requests == []
+    deadline = time.time() + 5
+    while ("POST", "/health") not in a.paths() and time.time() < deadline:
+        time.sleep(0.1)
+    assert ("POST", "/health") in a.paths() and 65536 in a.upload_sizes
+    time.sleep(0.3)
+    assert fcall(port)[:2] == (200, b"from primary")
+
+
+@on_powershell
+def test_forward_ps1_does_not_return_while_the_probe_fails(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    a.status = 521
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, start="secondary", probe_interval=1)
+    time.sleep(2.5)
+    assert ("POST", "/health") in a.paths()
+    assert fcall(port)[:2] == (200, b"from secondary")
+
+
+@on_powershell
+def test_forward_ps1_streams_chunks_as_they_arrive(ups, tmp_path):
+    import http.client
+    a, b = ups("primary"), ups("secondary")
+    a.chunks, a.chunk_delay = [b"data: one\n\n", b"data: two\n\n"], 1.0
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    c = http.client.HTTPConnection("localhost", port, timeout=10)
+    t = time.time()
+    c.request("POST", "/v1/messages", body=b"{}")
+    r = c.getresponse()
+    first = r.read1(65536)
+    assert first == b"data: one\n\n" and time.time() - t < 0.8
+    assert r.getheader("Transfer-Encoding") == "chunked" and r.getheader("Content-Type") == "text/event-stream"
+    assert r.read() == b"data: two\n\n" and time.time() - t >= 1.0
+
+
+@on_powershell
+def test_forward_ps1_serves_concurrent_requests(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    a.delay = 1.0
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    fcall(port)   # warm: the first request on a fresh PowerShell compiles the handler
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(fcall(port, "POST", "/v1/messages", b"{}")[:2])) for _ in range(3)]
+    t = time.time()
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert time.time() - t < 1.8
+    assert results == [(200, b"from primary")] * 3
+
+
+@on_powershell
+def test_forward_ps1_both_down_gives_a_502_naming_both_hosts(ups, tmp_path):
+    a, b = ups("primary", refuse=True), ups("secondary", refuse=True)
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    status, data, resp = fcall(port, "POST", "/v1/messages", b"{}")
+    assert status == 502 and resp.getheader("Content-Type") == "application/json"
+    assert json.loads(data) == {"type": "error", "error": {
+        "type": "api_error", "message": "gclaude: neither %s nor %s answers" % (a.netloc, b.netloc)}}
+
+
+@on_powershell
+def test_forward_ps1_replies_504_when_no_headers_come_and_does_not_switch(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    a.delay = 3
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b, extra=["-HeaderTimeout", "1"])
+    status, data, _ = fcall(port, "POST", "/v1/messages", b"{}")
+    assert status == 504 and json.loads(data)["error"]["message"] == "gclaude: %s sent no reply" % a.netloc
+    assert b.requests == []
+
+
+@on_powershell
+def test_forward_ps1_drops_the_client_connection_on_a_truncated_response(ups, tmp_path):
+    import http.client
+    a, b = ups("primary"), ups("secondary")
+    a.truncate = True
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    c = http.client.HTTPConnection("localhost", port, timeout=5)   # keep-alive client: must still see the end
+    c.request("POST", "/v1/messages", body=b"{}")
+    r = c.getresponse()
+    t = time.time()
+    with pytest.raises((http.client.IncompleteRead, ConnectionError)):
+        r.read()
+    assert time.time() - t < 2 and b.requests == []
+
+
+@on_powershell
+def test_forward_ps1_passes_on_a_reply_that_closes_the_upstream_connection(ups, tmp_path):
+    a, b = ups("primary"), ups("secondary")
+    a.close_after = True
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    assert fcall(port)[:2] == (200, b"from primary")
+
+
+@on_powershell
+def test_forward_ps1_reads_the_relay_from_gclaudes_settings_file_and_logs_only_the_switch(ups, tmp_path):
+    a, b = ups("primary", refuse=True), ups("secondary")
+    relay = tmp_path / "fallback-settings.json"
+    relay.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": b.url}}))
+    log = tmp_path / "fwd.log"
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, str(relay), extra=["-Log", str(log)])
+    assert fcall(port, "POST", "/v1/messages", b"secret-body", {"x-api-key": "sk-secret"})[:2] == (200, b"from secondary")
+    assert log.read_text().splitlines() == ["gclaude-forward: now using %s" % b.netloc]
+
+
+@on_powershell
+def test_forward_ps1_listens_on_loopback_only(ups, tmp_path):
+    from tests.test_gclaude_forward import local_non_loopback_address
+    import socket as so
+    a, b = ups("primary"), ups("secondary")
+    _, port, _ = start_ps_forwarder(ups, tmp_path, a, b)
+    addr = local_non_loopback_address()
+    if addr is None:
+        pytest.skip("no non-loopback local address")
+    try:   # refused, or (http.sys, which takes the port on every address) dropped unanswered
+        s = so.create_connection((addr, port), timeout=3)
+    except OSError:
+        got = b""
+    else:
+        s.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost:%d\r\n\r\n" % port)
+        try:
+            got = s.recv(100)
+        except OSError:
+            got = b""
+        s.close()
+    assert b" 200 " not in got and a.requests == [], got
+    assert fcall(port)[:2] == (200, b"from primary")
+
+
+def refused(port):
+    import socket as so
+    try:
+        so.create_connection(("localhost", port), timeout=1).close()
+        return False
+    except OSError:
+        return True
+
+
+@on_powershell
+def test_forward_ps1_exits_when_its_parent_is_gone(ups, tmp_path):
+    """Its parent is the cmd.exe running gclaude.cmd; here a cmd.exe or sh that waits for it, as that one would."""
+    a, b = ups("primary"), ups("secondary")
+    pf = tmp_path / "port"
+    cmd = fwd_command(a, b, pf)
+    wrapper = ["cmd.exe", "/d", "/c", subprocess.list2cmdline(cmd)] if sys.platform == "win32" else ["sh", "-c", '"$@"; :', "sh", *cmd]
+    parent = subprocess.Popen(wrapper, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ups.procs.append(parent)
+    port = wait_port(parent, pf)
+    time.sleep(1)
+    assert fcall(port)[:2] == (200, b"from primary")
+    parent.kill()
+    parent.wait()
+    t = time.time()
+    while not refused(port) and time.time() - t < 6:
+        time.sleep(0.1)
+    assert refused(port), "still listening %.1f s after its parent went" % (time.time() - t)
+    assert not pf.exists()
+
+
+@on_powershell
+def test_forward_ps1_exits_when_its_port_file_is_removed(ups, tmp_path):
+    """gclaude.cmd removes the port file when the session ends: the forwarder ends then, even where its parent goes on
+    (gclaude typed in a cmd window runs in that window's own cmd.exe)."""
+    a, b = ups("primary"), ups("secondary")
+    proc, port, pf = start_ps_forwarder(ups, tmp_path, a, b)
+    assert fcall(port)[:2] == (200, b"from primary")
+    pf.unlink()
+    proc.wait(timeout=6)
+    assert refused(port)

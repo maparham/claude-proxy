@@ -12,6 +12,9 @@
 # gclaude runs Claude Code with CLAUDE_CONFIG_DIR=%USERPROFILE%\.config\claude-gateway\claude, whose settings.json
 # sends requests to the gateway with this computer's key, shows your gateway limits on the status line, warns at
 # 80% of a limit, answers /usage with the gateway's figures and /account with your account and a dashboard link. Plain `claude` keeps this machine's own login.
+# When the dashboard names a relay (the gateway's route from Iran), each gclaude session goes through its own localhost
+# forwarder (gclaude-forward.ps1), which sends each request to the gateway or the relay, whichever answers, so a
+# session goes on when the route changes.
 # `gclaude update` updates claude-gateway from the dashboard (refreshing gclaude), then Claude Code itself.
 # gclaude's /logout_gclaude signs this computer out: it revokes the key when it is this computer's own and removes it here;
 # the next gclaude then signs this computer in again in the browser (as `on --login` does) before it starts, as it
@@ -39,6 +42,7 @@ $LauncherMark = 'rem Installed by claude-gateway on --gclaude.'
 $UsageMark = '# Installed by claude-gateway on --gclaude.'   # the same as on macOS/Linux
 $Settings = Join-Path $GDir 'settings.json'
 $Statusline = Join-Path $ClientDir 'statusline.ps1'   # a copy, so the installed folder can be replaced
+$Forwarder = Join-Path $ClientDir 'gclaude-forward.ps1'   # the same, for gclaude's per-session forwarder
 # How Claude Code runs it: forward slashes and double quotes read the same in cmd, PowerShell and Git Bash.
 $LineCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + ($Statusline -replace '\\', '/') + '"'
 $WarnCmd = "$LineCmd --warn"
@@ -395,6 +399,15 @@ function Write-Launcher($c) {   # gclaude.cmd, which reads the key from gclaude'
      '  goto :updated' + "`r`n" +
      ')'),
     "set `"CLAUDE_CONFIG_DIR=$(Cmd-Path $GDir)`"",
+    'rem A --settings naming an earlier session''s forwarder (http://localhost:N or 127.0.0.1:N, below), as in an old',
+    'rem command line pasted back, would point Claude Code at a port nothing listens on: gclaude starts again without',
+    'rem it, and that start gets a forwarder of its own. After --, every argument is Claude Code''s (:argscan).',
+    'set "GW_SCAN=" & set "GW_DROP=" & set "GW_REST=" & set "GW_PEND=" & set "GW_DASH="',
+    'for %%a in (%*) do if /i "%%~a"=="--settings" set "GW_SCAN=1"',
+    'if defined GW_SCAN for %%a in (%*) do call :argscan %%a',
+    'if defined GW_DROP if defined GW_PEND set GW_REST=%GW_REST% --settings',
+    'if defined GW_DROP call "%~f0" %GW_REST%',
+    'if defined GW_DROP exit /b',
     'rem Sign this computer in again first, as plain claude''s login would, when /logout_gclaude left its signed-out file',
     'rem (`if exist` reads any folder name, where findstr can''t) or the dashboard no longer accepts the key (the computer',
     'rem was removed there). Only a 401 counts: offline, without curl.exe, or with the dashboard slow or down, gclaude',
@@ -431,12 +444,33 @@ function Write-Launcher($c) {   # gclaude.cmd, which reads the key from gclaude'
     'rem It uploads probe.bin (64 KB, written with this file), as a request does: from Iran, Cloudflare passes a small',
     'rem request but stalls on an upload.',
     'rem GW_HEALTH is never empty: cmd mangles a line that takes a substring of an unset variable.',
-    'set "GW_RELAY=" & set "GW_HEALTH=none" & set "GW_ARGS="',
+    'set "GW_RELAY=" & set "GW_HEALTH=none" & set "GW_ARGS=" & set "GW_OWN=" & set "GW_PF=" & set "GW_PORT=" & set "GW_START=primary"',
     ("if exist `"%CLAUDE_CONFIG_DIR%\fallback-settings.json`" for /f %%h in ('curl.exe -s -o nul --max-time 3 -X POST --data-binary `"@%CLAUDE_CONFIG_DIR%\probe.bin`" -w `"%%{http_code}`" `"" +
      ($c.url.TrimEnd('/') + '/health').Replace('%', '%%') + "`" 2^>nul') do set `"GW_HEALTH=%%h`""),
     'if not "%GW_HEALTH%"=="none" set "GW_RELAY=1"',
     'for %%c in (2 3 4) do if "%GW_HEALTH:~0,1%"=="%%c" set "GW_RELAY="',
-    'if defined GW_RELAY for %%a in (%*) do if /i "%%~a"=="--settings" set "GW_RELAY="',
+    'if defined GW_RELAY set "GW_START=secondary"',
+    'for %%a in (%*) do if /i "%%~a"=="--settings" set "GW_OWN=1"',
+    'if defined GW_OWN set "GW_RELAY="',
+    'rem With a relay known, and unless an argument names settings of its own, Claude Code goes through',
+    'rem gclaude-forward.ps1 (a copy beside statusline.ps1): a localhost URL for this session that passes each request',
+    'rem to the gateway or the relay, whichever answers now, so a session goes on when the route changes (VPN, network,',
+    'rem Cloudflare). It starts on the relay when /health failed. start /b: its parent is this cmd, and it ends a few',
+    'rem seconds after this cmd does, or after its port file is removed (:fwdstop, when the session ends; typed in a cmd',
+    'rem window, gclaude runs in that window''s own cmd, which goes on). Its output goes nowhere: it shares the console.',
+    'rem When it gives no port within 2 s, Claude Code starts on the relay''s settings file when /health failed, as',
+    'rem before it had one. The ping is a 0.1 s wait (timeout fails when input is redirected).',
+    'if exist "%CLAUDE_CONFIG_DIR%\fallback-settings.json" if not defined GW_OWN set "GW_PF=%CLAUDE_CONFIG_DIR%\gclaude-forward-%RANDOM%%RANDOM%.port"',
+    ("if defined GW_PF start `"`" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Cmd-Path $Forwarder)`"" +
+     " -Primary `"$($c.url.TrimEnd('/').Replace('%', '%%'))`" -Secondary `"%CLAUDE_CONFIG_DIR%\fallback-settings.json`" -Start %GW_START%" +
+     ' -PortFile "%GW_PF%" -Log "%CLAUDE_CONFIG_DIR%\gclaude-forward.log" <nul >nul 2>nul'),
+    'if defined GW_PF for /l %%i in (1,1,20) do if not exist "%GW_PF%" ping -n 1 -w 100 127.255.255.255 >nul',
+    'if defined GW_PF if exist "%GW_PF%" set /p GW_PORT=<"%GW_PF%"',
+    'if defined GW_PORT for /f "delims=0123456789" %%x in ("%GW_PORT%") do set "GW_PORT="',
+    'if not defined GW_PORT if defined GW_PF del "%GW_PF%" 2>nul',
+    'if not defined GW_PORT set "GW_PF="',
+    'if defined GW_PORT set "GW_RELAY="',
+    'if defined GW_PORT set GW_ARGS=--settings "{\"env\": {\"ANTHROPIC_BASE_URL\": \"http://localhost:%GW_PORT%\"}}"',
     ('if defined GW_RELAY (' + "`r`n" +
      '  set GW_ARGS=--settings "%CLAUDE_CONFIG_DIR%\fallback-settings.json"' + "`r`n" +
      ')'),
@@ -445,6 +479,7 @@ function Write-Launcher($c) {   # gclaude.cmd, which reads the key from gclaude'
      '  set CLAUDE_GATEWAY_FROM_GCLAUDE=1' + "`r`n" +
      '  call claude-gateway on --gclaude --login || goto signinfailed' + "`r`n" +
      '  call claude %GW_ARGS% %*' + "`r`n" +
+     '  if defined GW_PF call :fwdstop' + "`r`n" +
      '  if exist "%CLAUDE_CONFIG_DIR%\signed-out" call :closed' + "`r`n" +
      '  exit /b' + "`r`n" +
      ')'),
@@ -455,14 +490,38 @@ function Write-Launcher($c) {   # gclaude.cmd, which reads the key from gclaude'
     'if "%~1"=="" set GW_HINT=1',
     'for %%a in (-c --continue -r --resume) do if "%~1"=="%%a" if "%~2"=="" set GW_HINT=1',
     'for %%a in (-r --resume) do if "%~1"=="%%a" if "%~3"=="" if not "%~2"=="" if not "%GW_A2:~0,1%"=="-" set GW_HINT=1',
-    'rem With the relay, Claude Code''s hint repeats --settings, so it is left as it is.',
+    'rem With the relay''s settings file, Claude Code''s hint repeats --settings, so it is left as it is (the',
+    'rem forwarder''s --settings, JSON, it leaves out).',
     'if defined GW_RELAY set "GW_HINT="',
     'if defined GW_HINT type nul >"%GW_MARK%" 2>nul || set "GW_HINT="',
     'rem call: an npm install''s claude is claude.cmd, and a batch run without call never comes back here.',
     'call claude %GW_ARGS% %*',
+    'if defined GW_PF call :fwdstop',
     'if defined GW_HINT call :resumehint',
     'if exist "%CLAUDE_CONFIG_DIR%\signed-out" call :closed',
     'exit /b',
+    'rem The session ended: removing the port file stops its forwarder. Keeps claude''s exit code.',
+    ':fwdstop',
+    'set "GW_RC=%ERRORLEVEL%"',
+    'del "%GW_PF%" 2>nul',
+    'exit /b %GW_RC%',
+    'rem One argument of gclaude''s (see the top): added to GW_REST, or, when it is a --settings value naming a forwarder',
+    'rem (http://localhost:N or 127.0.0.1:N, as gclaude gives it), left out with that --settings, setting GW_DROP.',
+    'rem findstr''s . stands for each of \" there.',
+    ':argscan',
+    'if defined GW_DASH goto argkeep',
+    'if defined GW_PEND goto argvalue',
+    'if "%~1"=="--" set "GW_DASH=1"',
+    'if /i "%~1"=="--settings" set "GW_PEND=1" & exit /b 0',
+    ':argkeep',
+    'set GW_REST=%GW_REST% %1',
+    'exit /b 0',
+    ':argvalue',
+    'set "GW_PEND="',
+    ('echo(%1| findstr /r /c:"^.{..env..: {..ANTHROPIC_BASE_URL..: ..http://localhost:[0-9][0-9]*..}}.$"' +
+     ' /c:"^.{..env..: {..ANTHROPIC_BASE_URL..: ..http://127\.0\.0\.1:[0-9][0-9]*..}}.$" >nul && set "GW_DROP=1" && exit /b 0'),
+    'set GW_REST=%GW_REST% --settings %1',
+    'exit /b 0',
     'rem The hint shows when this folder''s transcript exists, so one written during the session marks it; a console',
     'rem narrower than the line wrapped it, and output sent elsewhere has no line to change. Keeps claude''s exit code.',
     ':resumehint',
@@ -528,6 +587,7 @@ function Gclaude-On($c) {
 
   foreach ($d in $ClientDir, $GDir) { if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null } }
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'statusline.ps1') -Destination $Statusline -Force
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'gclaude-forward.ps1') -Destination $Forwarder -Force
 
   $s = Read-Json $Settings
   if (-not ($s -is [psobject])) { $s = New-Object psobject }
@@ -611,6 +671,8 @@ function Gclaude-Off {
   Remove-Item -LiteralPath (Join-Path $GDir 'signed-out') -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $GDir 'fallback-settings.json') -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $GDir 'probe.bin') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $Forwarder -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $GDir 'gclaude-forward.log') -Force -ErrorAction SilentlyContinue
   $cmds = Join-Path $GDir 'commands'
   foreach ($name in 'usage', 'account', 'logout_gclaude', 'logout') {   # logout: an older gclaude's
     $file = Join-Path $cmds "$name.md"
@@ -633,7 +695,7 @@ function Show-Status {
   if (-not $url) { Write-Output 'Not set up yet. Run: claude-gateway on --url https://claude.example.com'; return }
   Write-Output "gateway: $url"
   $relay = Field (Field (Read-Json (Join-Path $GDir 'fallback-settings.json')) 'env') 'ANTHROPIC_BASE_URL'
-  if ($relay) { Write-Output "relay: $relay (gclaude starts on it when the gateway does not answer)" }
+  if ($relay) { Write-Output "relay: $relay (gclaude switches to it when the gateway does not answer)" }
   Write-Output "dashboard: $($c.dashboard)"
   if (Launcher-Ours) { Write-Output "gclaude: installed ($Launcher)" } else { Write-Output 'gclaude: not set up' }
   try {
@@ -691,6 +753,7 @@ switch -Exact ($cmd) {
       # gclaude signs in (`on --login`), which refreshes the rest of its setup; it says so then, so nothing is said here.
       # Its launcher and commands are refreshed now, so the update's own new lines reach a signed-out computer too.
       Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'statusline.ps1') -Destination $Statusline -Force
+      Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'gclaude-forward.ps1') -Destination $Forwarder -Force
       Write-Commands
       Write-Launcher $c
       exit 0
