@@ -499,7 +499,7 @@ def test_the_statusline_shows_the_figures(gclaude, stub):
     stub.status_line = "maya \u00b7 daily $85/$100 \u00b7 5h 10%"
     r = gclaude()
     assert r.returncode == 0, r.out
-    assert "\u25c6" in r.stdout and "\x1b[33m$85/$100 85%" in r.stdout and "5h 10%" in r.stdout, r.out
+    assert r.stdout.startswith("\x1b[36mmaya") and "\x1b[33m$85/$100 85%" in r.stdout and "5h 10%" in r.stdout, r.out
     assert [h["authorization"] for p, h, _ in stub.requests if p.startswith("/api/me/status")][-1] == "Bearer sk-proxy-k"
 
 
@@ -527,7 +527,7 @@ def test_the_statusline_and_hook_leave_the_consoles_code_page_alone(installed, s
     script.write_text(f'@chcp 437 >nul\r\n@{command} <"{prompt}" >"{out}"\r\n@chcp >"{cp}"\r\n', encoding="ascii")
     subprocess.run(["cmd.exe", "/d", "/c", str(script)], env=env, timeout=120, creationflags=subprocess.CREATE_NEW_CONSOLE)
     if which == "statusline":
-        assert "\u25c6" in out.read_text(encoding="utf-8"), out.read_text(encoding="utf-8", errors="replace")
+        assert "\u00b7" in out.read_text(encoding="utf-8"), out.read_text(encoding="utf-8", errors="replace")
     assert cp.read_text().strip().endswith("437"), cp.read_text()
 
 

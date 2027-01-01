@@ -212,7 +212,7 @@ function pct(tok,  ab) { if (split(tok, ab, "/") == 2) return num(ab[2]) ? 100 *
 BEGIN { RE = "[$]?[0-9][0-9,.]*[KM]?/[$]?[0-9][0-9,.]*[KM]?%?|[0-9]+([.][0-9]+)?%" }
 '
 # figures LINE [colour]: each used/limit pair (with its " req"/" tok" unit) followed by its percentage, rounded
-# down so 100% means reached: `daily $305/$500 61%`. With colour: cyan with a leading diamond, so it stands apart
+# down so 100% means reached: `daily $305/$500 61%`. With colour: cyan, so it stands apart
 # from Claude Code's own items, and a figure turns yellow at 80% and red at 100%. The cache keeps the server's line.
 figures() {
   printf '%s\n' "$1" | awk -v colour="${2:-}" "$FIGURES"'
@@ -228,7 +228,7 @@ figures() {
       c = colour == "" ? "" : v >= 100 ? "\033[31m" : v >= 80 ? "\033[33m" : ""
       out = out pre (c ? c tok "\033[36m" : tok)
     }
-    printf (colour == "" ? "%s%s\n" : "\033[36m\342\227\206 %s%s\033[0m\n"), out, rest
+    printf (colour == "" ? "%s%s\n" : "\033[36m%s%s\033[0m\n"), out, rest
   }'
 }
 show() { figures "$1" colour; }

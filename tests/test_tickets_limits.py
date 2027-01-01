@@ -447,7 +447,7 @@ def test_user_view_and_status_line_name_the_week_limit(env):
     assert set(views) == {"5h_limit", "weekly_limit"} and views["weekly_limit"]["limit"] == 100.0
     assert views["weekly_limit"]["reset_in"] is None and views["5h_limit"]["reset_in"]
     line = _status_line(user(conn, ids["alice"]), sts, None)
-    assert line.startswith("alice · 5h 0% (resets in") and line.endswith(" · week 0%")   # never the weekly reset
+    assert line.startswith("alice · 5h: 0%, resets in") and line.endswith(" · week: 0%")   # never the weekly reset
 
 
 def test_status_line_shows_one_meter_and_the_whole_pass(env):
@@ -465,7 +465,7 @@ def test_status_line_shows_one_meter_and_the_whole_pass(env):
     assert weeks["weeks"][0]["pct"] == pytest.approx(weekly.pct)
     assert weeks["ticket_pct"] == pytest.approx(100 * (weekly.current * 100 / weekly.capacity) / capacity.pass_total(conn, t))
     line = _status_line(user(conn, ids["alice"]), sts, None, weeks)
-    assert f"{weeks['ticket_pct']:.0f}% used (expires in 6d:23h:55m)" in line   # granted 300 s ago
+    assert f"{weeks['ticket_pct']:.0f}%, ends in 6d:23h:55m" in line   # granted 300 s ago
     assert "part" not in line and line.count("resets in") == 1   # only the 5-hour limit's
     later = limits.ticket_weeks(conn, cfg, ids["alice"], NOW + 4 * DAY)   # into the second week
     assert len(later["weeks"]) == 1 and "part" not in limits_line(conn, cfg, ids, later)
@@ -476,11 +476,11 @@ def test_status_line_is_the_whole_pass_s_use_whatever_the_weeks():
     week's meter is full (gclaude warns on the highest percentage on the line)."""
     from claude_proxy.web import _ticket_weeks_text
     weeks = {"weeks": [{"pct": 77.0, "state": "current", "share": 1.0}], "ticket_pct": 98.8, "ends_in": 2 * 3600, "length": "week"}
-    assert _ticket_weeks_text(weeks, "") == "99% used (expires in 2h:0m)"
+    assert _ticket_weeks_text(weeks, "") == "99%, ends in 2h:0m"
     weeks["weeks"][0]["pct"] = 85.0
-    assert _ticket_weeks_text(weeks | {"ticket_pct": 60.0, "ends_in": 23 * 3600, "length": "day"}, "") == "60% used (expires in 23h:0m)"
+    assert _ticket_weeks_text(weeks | {"ticket_pct": 60.0, "ends_in": 23 * 3600, "length": "day"}, "") == "60%, ends in 23h:0m"
     weeks["weeks"][0]["pct"] = 100.0   # stopped before the reset (no room to borrow): said, with a 100% figure gclaude warns on
-    assert _ticket_weeks_text(weeks | {"ticket_pct": 60.0, "ends_in": 23 * 3600}, "") == "used up for now (100%) · 60% used (expires in 23h:0m)"
+    assert _ticket_weeks_text(weeks | {"ticket_pct": 60.0, "ends_in": 23 * 3600}, "") == "used up for now (100%), 60%, ends in 23h:0m"
 
 
 def test_days_and_hours():
@@ -500,7 +500,7 @@ def test_status_line_never_marks_shares_estimated(env):
     fresh(conn, NOW - 100, util5=1, util7=1)
     sts = limits.states(conn, cfg, ids["alice"], now=NOW + 2000)   # stale: estimated from weighted tokens
     line = _status_line(user(conn, ids["alice"]), sts, None)
-    assert " · 5h 20% (resets in" in line and line.endswith(" · week 47%")   # no "est.": a guess is still their use
+    assert " · 5h: 20%, resets in" in line and line.endswith(" · week: 47%")   # no "est.": a guess is still their use
 
 
 def test_share_7d_counts_the_users_own_tokens_while_snapshots_are_fresh(env):
@@ -745,7 +745,7 @@ def test_human_waits():
 def test_status_line_caps_use_at_100_percent():
     from claude_proxy.web import _ticket_weeks_text
     weeks = {"weeks": [{"pct": 104.0, "state": "current", "share": 1.0}], "ticket_pct": 103.0, "ends_in": 3600, "length": "week"}
-    assert _ticket_weeks_text(weeks, "") == "used up for now (100%) · 100% used (expires in 1h:0m)"
+    assert _ticket_weeks_text(weeks, "") == "used up for now (100%), 100%, ends in 1h:0m"
 
 
 def test_usage_data_unavailable_says_try_again_shortly(db, monkeypatch):

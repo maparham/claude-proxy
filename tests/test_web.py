@@ -217,7 +217,7 @@ async def test_status_line_says_when_each_limit_resets(env):
     conn.execute("INSERT INTO limits(user_id, kind, scope, value, unit, updated_at) VALUES(?,?,?,?,?,0)", (ids["bob"], "share_5h", "*", "50", "pct"))
     async with asgi_client(create_dashboard_app(gw)) as c:
         r = await c.get("/api/me/status?format=text", headers=bearer(keys["bob"]))
-    assert re.fullmatch(r"bob · daily 1/5 req \(resets in 23h 58m\) · 5h \d+% \(resets in (59|60)m\) · weekly .*\n", r.text), r.text
+    assert re.fullmatch(r"bob · daily 1/5 req \(resets in 23h 58m\) · 5h: \d+%, resets in (0h:59m|1h:0m) · weekly .*\n", r.text), r.text
 
 
 async def test_status_line_says_when_the_shared_subscription_is_used_up(env):

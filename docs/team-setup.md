@@ -61,7 +61,7 @@ If your machine has no Claude login of its own, you can instead point plain `cla
 
 ## Seeing your limits
 
-- **Status line** in `gclaude`: your limits, e.g. `◆ maya · daily $61/$100 61% (resets in 3.2 h)`: used, limit, percentage, and when the
+- **Status line** in `gclaude`: your limits, e.g. `maya · daily $61/$100 61% (resets in 3.2 h)`: used, limit, percentage, and when the
   count goes back to zero. A daily window opens with your first request and lasts 24 hours. A figure turns yellow at 80% and
   red at 100%. If you have your own status line in `claude`, `gclaude` shows it after your limits.
 - **Warning**: from 80% of a limit, Claude Code shows `Gateway: …` above its reply (again every 15 minutes, and at

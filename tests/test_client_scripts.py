@@ -206,7 +206,7 @@ def test_statusline_mode_still_colours_figures(stub, warn_env):
     stub.status_line = "alice · daily 90/100 req"
     r = run(["sh", str(STATUSLINE)], warn_env)
     assert r.returncode == 0
-    assert "\033[33m90/100 req 90%\033[36m" in r.stdout and r.stdout.startswith("\033[36m◆ alice")
+    assert "\033[33m90/100 req 90%\033[36m" in r.stdout and r.stdout.startswith("\033[36malice")
 
 
 def plain(text):
@@ -217,7 +217,7 @@ def plain(text):
 def test_statusline_shows_each_used_limit_pair_as_a_percentage(stub, warn_env):
     stub.status_line = "alice · daily $305/$500 · weekly 4.2M/5.0M tok (resets in 7.0 days) · 5h 30% · x 996/1000 req"
     r = run(["sh", str(STATUSLINE)], warn_env)
-    assert plain(r.stdout) == ("◆ alice · daily $305/$500 61% · weekly 4.2M/5.0M tok 84% (resets in 7.0 days) · 5h 30%"
+    assert plain(r.stdout) == ("alice · daily $305/$500 61% · weekly 4.2M/5.0M tok 84% (resets in 7.0 days) · 5h 30%"
                                " · x 996/1000 req 99%\n")                  # rounded down: 100% only once reached
 
 
@@ -233,14 +233,14 @@ def test_statusline_then_shows_the_users_own_line_after_the_gateway_line(stub, w
     mine = own_statusline(tmp_path, 'printf "mine %s" "$(cat)"\n')
     r = run(["sh", str(STATUSLINE), "--then", shlex.quote(str(mine))], warn_env, stdin='{"model": "x"}')
     assert r.returncode == 0, r.stderr
-    assert plain(r.stdout) == '◆ alice · daily 10/100 req 10% | mine {"model": "x"}\n'
+    assert plain(r.stdout) == 'alice · daily 10/100 req 10% | mine {"model": "x"}\n'
 
 
 def test_statusline_then_shows_the_gateway_line_once_when_the_users_line_has_it_too(stub, warn_env, tmp_path):
     import shlex
     mine = own_statusline(tmp_path, f'printf "%s mine" "$(sh {shlex.quote(str(STATUSLINE))} </dev/null)"\n')
     r = run(["sh", str(STATUSLINE), "--then", shlex.quote(str(mine))], warn_env)
-    assert plain(r.stdout) == "◆ alice · daily 10/100 req 10% |  mine\n"
+    assert plain(r.stdout) == "alice · daily 10/100 req 10% |  mine\n"
 
 
 def test_statusline_then_without_dashboard_still_shows_the_users_line(warn_env, tmp_path):
@@ -253,7 +253,7 @@ def test_statusline_then_without_dashboard_still_shows_the_users_line(warn_env, 
 
 def test_statusline_skips_the_percentage_of_a_zero_limit(stub, warn_env):
     stub.status_line = "alice · daily $0/$0"
-    assert plain(run(["sh", str(STATUSLINE)], warn_env).stdout) == "◆ alice · daily $0/$0\n"
+    assert plain(run(["sh", str(STATUSLINE)], warn_env).stdout) == "alice · daily $0/$0\n"
 
 
 def test_warning_and_usage_carry_the_percentage_too(stub, warn_env):
@@ -1243,7 +1243,7 @@ def test_gclaude_statusline_keeps_the_users_own_after_the_gateway_line(stub, hom
     tmp = home / "tmp"
     r = run(["sh", "-c", line["command"]], {"PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(tmp),
                                             "CLAUDE_GATEWAY_DASHBOARD": stub.url, "ANTHROPIC_AUTH_TOKEN": "sk-proxy-full"})
-    assert plain(r.stdout) == "◆ alice · daily 10/100 req 10% | mine\n"
+    assert plain(r.stdout) == "alice · daily 10/100 req 10% | mine\n"
     assert cg(home, "on", "--gclaude").returncode == 0                   # a rerun doesn't wrap it twice
     assert json.loads(gsettings.read_text())["statusLine"] == line
     assert cg(home, "off", "--gclaude").returncode == 0
@@ -2576,4 +2576,4 @@ def test_statusline_shows_the_model_red_when_dearer_than_the_default_else_green(
     r = run(["sh", str(STATUSLINE)], warn_env, stdin=stdin)
     assert r.returncode == 0, r.stderr
     assert r.stdout.endswith("\033[0m | " + shown + "\n")
-    assert plain(r.stdout).startswith("◆ alice · daily 10/100 req 10% | [")
+    assert plain(r.stdout).startswith("alice · daily 10/100 req 10% | [")

@@ -320,7 +320,7 @@ async def test_statusline_names_the_pass_it_measures(env):
         trial = conn.execute("SELECT id FROM tickets WHERE trial=1").fetchone()[0]
         conn.execute("UPDATE users SET pass_pin=? WHERE id=?", (trial, ids["alice"]))
         line = (await c.get("/api/me/status", headers=h)).json()["line"]
-    assert line.startswith("alice · Lite free trial · ") and "expires in 0h:59m" in line, line
+    assert line.startswith("alice · Lite free trial: ") and "ends in 0h:59m" in line, line
 
 
 def test_trial_card_shows_setup_after_claim_until_a_computer_is_connected(tmp_path):

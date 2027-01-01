@@ -2796,12 +2796,12 @@ def _days_hours_minutes(s: int) -> str:
 
 
 def _ticket_weeks_text(weeks: dict, est: str) -> str:
-    """`30% used (expires in 3d:5h:12m)`: a pass is one allowance, so the whole pass's use whatever Anthropic weeks it
-    crosses (2026-12-25). When the week's meter is full (and the pass is not used up for good), `used up for now (100%) · 30% used (...)`: gclaude warns on the
+    """`30%, ends in 3d:5h:12m`: a pass is one allowance, so the whole pass's use whatever Anthropic weeks it
+    crosses (2026-12-25). When the week's meter is full (and the pass is not used up for good), `used up for now (100%), 30%, ends in ...`: gclaude warns on the
     highest percentage on the line, and a pass that cannot serve until the weekly reset is at a limit."""
-    ticket = f"{min(weeks['ticket_pct'], 100):.0f}%{est} used (expires in {_days_hours_minutes(weeks['ends_in'])})"
+    ticket = f"{min(weeks['ticket_pct'], 100):.0f}%{est}, ends in {_days_hours_minutes(weeks['ends_in'])}"
     stopped = any(w["pct"] >= 100 for w in weeks["weeks"]) and not weeks.get("spent")   # used up for good reads as the plain figure
-    return f"used up for now (100%) · {ticket}" if stopped else ticket
+    return f"used up for now (100%), {ticket}" if stopped else ticket
 
 
 def _ticket_name(conn, cfg, t: dict | None) -> str | None:
@@ -2814,7 +2814,8 @@ def _ticket_name(conn, cfg, t: dict | None) -> str | None:
 
 
 def _status_line(user, states, account, weeks: dict | None = None, ticket: str | None = None) -> str:
-    """e.g. `maya · Lite week ticket · daily $61/$100 (resets in 3.2 h) · plan 5h 8% (yours 6%) · week 10%`: the user's limits as
+    """e.g. `maya · Lite week pass: 1%, ends in 6d:22h:28m · 5h: 10%, resets in 3h:22m` for a user with a pass, or, for an
+    admin, `maya · daily $61/$100 (resets in 3.2 h) · plan 5h 8% (yours 6%) · week 10%`: the user's limits as
     used/limit, each with when its window resets, then, for an admin (`account` given), the shared subscription's quota
     and the estimated part their requests used. A non-admin's share limits read as their own allowance: `5h 30% (resets in 2.1 h)`;
     with a ticket's `weeks` (limits.ticket_weeks), its weekly limit reads as each week's use and the whole ticket's.
@@ -2829,11 +2830,16 @@ def _status_line(user, states, account, weeks: dict | None = None, ticket: str |
             label = _SHARE_PERIOD.get(period, period)
             est = ""   # an estimate is still the user's use as best known: no "est." for them
             if s.skipped or s.current is None:
-                parts.append(f"{label} n/a")
-            elif period == "7d" and s.tier is not None and weeks:   # a ticket's weekly piece
-                parts.insert(head, _ticket_weeks_text(weeks, est))
-            else:
-                parts.append(f"{label} {min(s.pct, 100):.0f}%{est}{'' if period == '7d' else _resets(s)}")   # the request past it is served   # never the account's weekly reset
+                parts.append(f"{label}: n/a")
+            elif period == "7d" and s.tier is not None and weeks:   # a ticket's weekly piece, after the pass's name
+                text = _ticket_weeks_text(weeks, est)
+                if ticket:
+                    parts[head - 1] = f"{ticket}: {text}"
+                else:
+                    parts.insert(head, text)
+            else:   # the request past it is served; never the account's weekly reset
+                resets = f", resets in {_days_hours_minutes(s.reset_in)}" if period != "7d" and s.reset_in else ""
+                parts.append(f"{label}: {min(s.pct, 100):.0f}%{est}{resets}")
             continue
         if base == "share":
             label = f"{_SHARE_PERIOD.get(period, period)} share"

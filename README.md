@@ -108,10 +108,10 @@ one; then it says how to add them to it). Setting it up by hand instead:
 "statusLine": { "type": "command", "command": "/path/to/scripts/statusline.sh", "refreshInterval": 30 }
 ```
 
-It prints each of their limits, e.g. `maya · daily $61/$100 61% (resets in 3h 12m) · 5h 30% (resets in 2h 6m)`: a
+It prints each of their limits, e.g. `maya · daily $61/$100 61% (resets in 3h 12m) · 5h: 30%, resets in 2h:6m`: a
 used/limit figure gets its percentage, rounded down, and each limit says when it resets (a usage limit when its window
 ends, a share limit with the account's bucket). It is
-cyan with a leading `◆`, and a figure turns yellow at 80% and red at 100%. They can also sign in to the dashboard with their key and
+cyan, and a figure turns yellow at 80% and red at 100%. They can also sign in to the dashboard with their key and
 see only their own data.
 
 `claude-gateway on` also adds a prompt hook (`statusline.sh --warn`): when any of those figures reaches 80%,

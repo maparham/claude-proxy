@@ -359,9 +359,9 @@ def test_pass_weeks_is_one_entry_with_whole_use(env, monkeypatch):
 def test_status_line_says_used_up_for_now_when_the_week_is_full():
     from claude_proxy.web import _ticket_weeks_text
     weeks = {"weeks": [{"pct": 100, "state": "current", "share": 1.0}], "ticket_pct": 40, "ends_in": 3 * DAY, "length": "week"}
-    assert _ticket_weeks_text(weeks, "").startswith("used up for now (100%) · ")
+    assert _ticket_weeks_text(weeks, "").startswith("used up for now (100%), ")
     weeks["weeks"][0]["pct"] = 60
-    assert _ticket_weeks_text(weeks, "").startswith("40% used")
+    assert _ticket_weeks_text(weeks, "").startswith("40%, ends in")
 
 
 @pytest.mark.parametrize("length", ["day", "week", "month"])
@@ -380,7 +380,7 @@ def test_terms_have_no_parts_for_any_length(env, length):
 def test_used_up_for_good_is_not_said_used_up_for_now():
     from claude_proxy.web import _ticket_weeks_text
     weeks = {"weeks": [{"pct": 100, "state": "current", "share": 1.0}], "ticket_pct": 100, "ends_in": 3600, "length": "week", "spent": True}
-    assert _ticket_weeks_text(weeks, "") == "100% used (expires in 1h:0m)"
+    assert _ticket_weeks_text(weeks, "") == "100%, ends in 1h:0m"
 
 
 def test_pass_weeks_counts_a_move_s_use_before_once(bw):

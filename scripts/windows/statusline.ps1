@@ -219,7 +219,7 @@ try {
     return Num $tok
   }
   # Figures: each used/limit pair (with its " req"/" tok" unit) followed by its percentage, rounded down so 100%
-  # means reached. With colour: cyan with a leading diamond, a figure yellow at 80% and red at 100%.
+  # means reached. With colour: cyan, a figure yellow at 80% and red at 100%.
   function Figures([string]$line, [bool]$colour) {
     $e = [char]27
     $out = ''; $rest = $line
@@ -237,7 +237,7 @@ try {
       if ($colour) { if ($v -ge 100) { $c = "$e[31m" } elseif ($v -ge 80) { $c = "$e[33m" } }
       if ($c) { $out += $pre + $c + $tok + "$e[36m" } else { $out += $pre + $tok }
     }
-    if ($colour) { return "$e[36m" + [char]0x25C6 + ' ' + $out + $rest + "$e[0m" }
+    if ($colour) { return "$e[36m" + $out + $rest + "$e[0m" }
     return $out + $rest
   }
   function Peak([string]$line) {

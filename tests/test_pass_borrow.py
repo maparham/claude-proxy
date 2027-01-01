@@ -276,7 +276,7 @@ def test_split_bar_follows_what_was_borrowed(env):
     assert [w["share"] for w in weeks["weeks"]] == [1.0]
     assert weeks["weeks"][0]["pct"] == pytest.approx(100 * 0.4 / whole)    # the meter: use of what it may use now
     assert weeks["ticket_pct"] == pytest.approx(100 * 0.4 / whole)
-    assert _ticket_weeks_text(weeks, "").startswith(f"{100 * 0.4 / whole:.0f}% used")   # one allowance: no part named
+    assert _ticket_weeks_text(weeks, "").startswith(f"{100 * 0.4 / whole:.0f}%, ends in")   # one allowance: no part named
 
 
 def test_serving_pass_card_is_not_marked_at_its_limit_while_borrowing(env):
@@ -369,7 +369,7 @@ def test_status_line_of_a_stopped_day_pass_says_used_up_for_now(env):
     sts = limits.states(conn, cfg, ids["alice"], now=AT)
     weeks = limits.ticket_weeks(conn, cfg, ids["alice"], AT, next(s for s in sts if s.kind == "share_7d"))
     assert weeks is not None and weeks["weeks"][0]["pct"] >= 100
-    assert " · used up for now (100%) · " in _status_line(user(conn, ids["alice"]), sts, None, weeks)
+    assert " · used up for now (100%), " in _status_line(user(conn, ids["alice"]), sts, None, weeks)
 
 
 def test_a_week_pass_over_its_part_shows_no_phantom_debt_on_the_next(db):

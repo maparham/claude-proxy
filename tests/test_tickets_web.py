@@ -539,8 +539,8 @@ async def test_my_status_gives_the_weekly_limits_week_breakdown(env):
         me = (await c.get("/api/me/status", headers=bearer(keys["alice"]))).json()
     weekly = next(v for v in me["limits"] if v["kind"] == "weekly_limit")
     assert [w["state"] for w in weekly["weeks"]["weeks"]] == ["current"] and weekly["weeks"]["ticket_pct"] == 0
-    assert "0% used (expires in 6d:23h:59m)" in me["line"] and "part" not in me["line"]
-    assert me["line"].startswith("alice · Lite week pass · ")   # the statusline names the ticket it runs on
+    assert "0%, ends in 6d:23h:59m" in me["line"] and "part" not in me["line"]
+    assert me["line"].startswith("alice · Lite week pass: ")   # the statusline names the ticket it runs on
 
 
 async def test_the_ticket_filter_reaches_a_deleted_users_tickets(env):
